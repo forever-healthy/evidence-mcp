@@ -48,13 +48,13 @@ export function statusAnswer(s: Record<string, unknown>): string {
 }
 
 // A verdict: verdict, score (two decimals; null means no judgement) and basis
-// always; reason and error when set, superseded when true, glyphs_unresolved
+// always; reason and error when set, corrections (how many stored corrections the claim was judged against) when above 0, glyphs_unresolved
 // when above 0. Not the claim, the ID or the model (fh_info names it).
-export function verdictAnswer(r: { verdict: string; score: number | null; basis?: string | null; reason?: string | null; error?: string | null; superseded?: boolean | null; glyphs_unresolved?: number | null }): string {
+export function verdictAnswer(r: { verdict: string; score: number | null; basis?: string | null; reason?: string | null; error?: string | null; corrections?: number | null; glyphs_unresolved?: number | null }): string {
   if (r.error) return compact({ verdict: "error", error: r.error });
   const o: Record<string, unknown> = { verdict: r.verdict, score: r.score === null ? null : Math.round(r.score * 100) / 100, basis: r.basis ?? null };
   if (r.reason) o.reason = r.reason;
-  if (r.superseded) o.superseded = true;
+  if (r.corrections) o.corrections = r.corrections;
   if (r.glyphs_unresolved) o.glyphs_unresolved = r.glyphs_unresolved;
   return compact(o);
 }

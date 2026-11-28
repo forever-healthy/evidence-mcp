@@ -41,7 +41,7 @@ import { readPaper, verifyClaim, type Paper, type VerifyResult } from "./verify.
 export type Cached = {
   key: string; id: string; claim: string; model: string; threshold: number; text: string; date: string;
   verdict: VerifyResult["verdict"]; reason: string | null; score: number; basis: VerifyResult["basis"];
-  windows: number; glyphs_unresolved: number; superseded: boolean | null;
+  windows: number; glyphs_unresolved: number; corrections?: number;
 };
 
 const sha = (s: string) => createHash("sha1").update(s).digest("hex");
@@ -83,15 +83,16 @@ export async function verifyCached(claim: string, id: string, cfg: VerifyConfig 
   const paper = await read(id, libraryDir);
   const once = () => paper;
   if ("error" in paper || !cfg) return { ...(await verifyClaim(claim, id, cfg, decide, once)), cached: false };
-  const text = textHash(paper.text);
+  // The corrections are part of what was judged: a correction stored since is a new text (none: the paper's hash as before).
+  const text = textHash(paper.corrections ? `${paper.corrections}\n\n${paper.text}` : paper.text);
   const file = verdictFile(libraryDir, cacheKey(claim, paper.id, cfg.model, cfg.threshold, text));
   const hit = lookup(file, settings().refresh_after_days);
   if (hit) {
-    return { claim, id: paper.id, verdict: hit.verdict, reason: hit.reason, score: hit.score, basis: hit.basis, windows: hit.windows, glyphs_unresolved: hit.glyphs_unresolved, superseded: hit.superseded, model: hit.model, cached: true };
+    return { claim, id: paper.id, verdict: hit.verdict, reason: hit.reason, score: hit.score, basis: hit.basis, windows: hit.windows, glyphs_unresolved: hit.glyphs_unresolved, corrections: hit.corrections ?? 0, model: hit.model, cached: true };
   }
   const r = await verifyClaim(claim, id, cfg, decide, once);
   if (!r.error && r.score !== null) {
-    remember(file, { key: file.slice(-21, -5), id: paper.id, claim: normalizeClaim(claim), model: cfg.model, threshold: cfg.threshold, text, date: today(), verdict: r.verdict, reason: r.reason, score: r.score, basis: r.basis, windows: r.windows, glyphs_unresolved: r.glyphs_unresolved, superseded: r.superseded });
+    remember(file, { key: file.slice(-21, -5), id: paper.id, claim: normalizeClaim(claim), model: cfg.model, threshold: cfg.threshold, text, date: today(), verdict: r.verdict, reason: r.reason, score: r.score, basis: r.basis, windows: r.windows, glyphs_unresolved: r.glyphs_unresolved, corrections: r.corrections });
   }
   return { ...r, cached: false };
 }

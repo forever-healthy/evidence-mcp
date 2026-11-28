@@ -59,6 +59,7 @@ export type Counts = {
   retracted: number;
   not_citable: number; // retracted, or title only — nothing to read
   errata: number;      // entries with an erratum_in notice
+  errata_with_text: number;   // of those, entries holding a correction's text (<entry>-correction-*.md, src/entry.ts): the rest await a fetch (#6: entries written before 2026-11-28 get theirs when added again)
   concerns: number;    // entries with an expression_of_concern_in notice
   updates: number;     // entries with an update_in notice (superseded by a newer version)
 };
@@ -100,7 +101,7 @@ export function libraryInfo(libraryDir: string, host: string, tiers: ResolvedTie
 // WALKERS second-level folders at once.
 const WALKERS = 8;
 export async function countLibrary(libraryDir: string): Promise<Counts> {
-  const c: Counts = { counted: "", entries: 0, size_bytes: 0, size: "", by_type: {}, by_level: {}, types: {}, retracted: 0, not_citable: 0, errata: 0, concerns: 0, updates: 0 };
+  const c: Counts = { counted: "", entries: 0, size_bytes: 0, size: "", by_type: {}, by_level: {}, types: {}, retracted: 0, not_citable: 0, errata: 0, errata_with_text: 0, concerns: 0, updates: 0 };
   const dirs = async (p: string) => { try { return (await readdir(p, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => join(p, d.name)); } catch { return []; } };
   const entry = async (type: string, dir: string) => {
     let names: string[];
@@ -124,7 +125,7 @@ export async function countLibrary(libraryDir: string): Promise<Counts> {
       const types = await noticeTypes(md, join(dir, name));
       if (field(md, "retracted") === "yes" || types.has("retraction_in") || types.has("partial_retraction_in") || types.has("retracted_and_republished_in")) { c.retracted++; c.not_citable++; t.retracted++; }
       else if (level === "title") c.not_citable++;
-      if (types.has("erratum_in")) c.errata++;
+      if (types.has("erratum_in")) { c.errata++; if (names.some((n) => n.includes("-correction-") && n.endsWith(".md"))) c.errata_with_text++; }
       if (types.has("expression_of_concern_in")) c.concerns++;
       if (types.has("update_in")) c.updates++;
     }

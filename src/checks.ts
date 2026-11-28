@@ -102,6 +102,19 @@ export function checkFulltext(md: string, title: string, titleSource?: string, d
   return { ok: true };
 }
 
+// A correction notice (erratum) is a few sentences, sometimes a replaced table: none of an article's
+// structure, so the article check refuses it (20 of 26 notices fetched on 2026-11-28 ended "no article
+// body"). A notice is accepted when the text is no wall page, is the notice (its title or DOI, or the
+// title or DOI of the paper it corrects — "Erratum" alone names nothing) and speaks of a correction.
+const CORRECTION_WORDS = /\b(correct(ed|ion|ions|s)?|errat(um|a)|corrigend(um|a)|incorrect(ly)?|errors?|mistakes?|inadvertently|omitted|amend(ed|ment)|should (read|have|be)|has been updated)\b/i;
+export function checkNotice(md: string, title: string, titleSource: string | undefined, doi: string | null | undefined, of: { title: string; doi: string | null }): Check {
+  if (isWallPage(md)) return { ok: false, reason: "wall page" };
+  const named = (t: string) => norm(t).length >= 20 && (hasTitle(md, t) || (!!titleSource && hasTitle(titleSource, t)));
+  if (!named(title) && !named(of.title) && !hasDoi(md, doi) && !hasDoi(md, of.doi)) return { ok: false, reason: "title missing" };
+  if (!CORRECTION_WORDS.test(md)) return { ok: false, reason: "no correction text" };
+  return { ok: true };
+}
+
 // --- Is it this paper, or another document under its name? (#7) --------------
 // A paper's full text holds its own abstract, nearly word for word. Counted on live (2026-11-26, 5,164 full
 // texts): 95% hold every sentence of it, and 8 were not the paper at all — a commentary on it, a letters page,
@@ -132,10 +145,20 @@ export function titleAtStart(md: string, title: string): number {
 
 const SUPPLEMENT = /\bsupplement(?:ary|al)\s+(?:appendix|materials?|information|data|files?)\b/i;
 
+// A text mostly in another script than the abstract's cannot hold its sentences or the title, whatever it is:
+// a Russian article whose record has an English title and abstract (refused wrongly on live 2026-11-28,
+// doi:10.21856/j-pep.2010.3.01). Sampled from the start; the words compared are Latin ones (`tokens`).
+export function latinShare(md: string): number {
+  const letters = md.slice(0, 20000).match(/\p{L}/gu) ?? [];
+  return letters.length ? letters.filter((c) => /\p{Script=Latin}/u.test(c)).length / letters.length : 1;
+}
+
 // null: nothing says it is another document. `md` without the "# <title>" heading and head line the converters
-// prepend. An abstract of fewer than three sentences decides nothing.
+// prepend. An abstract of fewer than three sentences decides nothing, and neither does a text in another script
+// than the abstract's.
 export function anotherDocument(md: string, title: string, abstract: string | null | undefined): string | null {
   if (!abstract) return null;
+  if (latinShare(abstract) >= 0.5 && latinShare(md) < 0.5) return null;
   const a = abstractInText(md, abstract);
   if (a.sentences < 3 || a.found > 0) return null;
   if (SUPPLEMENT.test(md.split(/\s+/).slice(0, 300).join(" "))) return "supplementary material";

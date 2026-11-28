@@ -1,9 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { entryExists, readMeta, NOTHING_TO_VERIFY } from "../entry.js";
+import { entryExists, readMeta, readCorrections, correctionsText, splitLegacyBlock, NOTHING_TO_VERIFY } from "../entry.js";
 import { parseId } from "../ids.js";
 import { entryPaths, FH_EVIDENCE_DIR } from "../layout.js";
 import { UNRESOLVED_GLYPH } from "../pdf.js";
-import { CORRECTED_HEADING } from "../entry.js";
 import type { VerifyConfig } from "./config.js";
 import type { Decide } from "./decider.js";
 
@@ -164,14 +163,24 @@ export function fragment(claim: string): string | null {
   return null;
 }
 
-// A correction of the paper's figures is stored ("Corrected in PubMed
-// abstract"): does the claim use a figure the correction replaced? Asked only
-// for such papers, against the corrected sentences alone.
-export const SUPERSEDED = "The corrected text replaces figures that the paper first published wrongly. Does the statement give a figure for a quantity the corrected text also gives, but with a different value — the superseded, uncorrected figure? If the statement's figures match the corrected text, or it concerns something the corrected text does not cover, answer false.";
-export function correctedText(md: string): string | null {
-  const i = md.indexOf(`\n${CORRECTED_HEADING}\n`);
-  if (i < 0) return null;
-  return md.slice(i + CORRECTED_HEADING.length + 2).split("\n").filter((l) => l.trim() && !/^NLM corrected these sentences/.test(l)).join("\n").trim() || null;
+// A paper with stored corrections (src/entry.ts: the journal's notice, PubMed's corrected abstract
+// sentences) is judged as corrected: the corrections stand in front of every window of its text and
+// the question says that they count. Measured 2026-11-28 on 5 papers whose stored text still holds
+// the figure a notice replaced, three claims each (pplx-decider-v1.2, threshold 0.5):
+// - without the corrections: the old figure passes in 5, the corrected one fails in 3;
+// - corrections in front, question unchanged: the corrected figure passes in 5, the old one still in 5
+//   (0.67–0.93: the paper does state it);
+// - with the sentence below: the old figure fails in 5, the corrected one passes in 5; a claim the
+//   correction does not touch scores 1.00 in every variant.
+// Before, the corrected sentences were a second question ("superseded", a mark beside a pass).
+export const CORRECTED = " The paper starts with its corrections, which the journal published later: where a correction differs from the paper's text, the correction counts and the text it replaces does not.";
+// The corrections for one request: at most a quarter of the window, so the paper keeps its room.
+export const correctionsBlock = (corrections: string, window: number): string => `## Corrections to this paper\n\n${corrections.slice(0, Math.max(2000, Math.floor(window / 4)))}`;
+// The paper's windows with its corrections in front of each (none: the windows as they are).
+export function correctedWindows(text: string, corrections: string | null | undefined, max: number): string[] {
+  if (!corrections) return windows(text, max);
+  const block = correctionsBlock(corrections, max);
+  return windows(text, max - block.length - 2).map((w) => `${block}\n\n${w}`);
 }
 
 export type Basis = "full_text" | "abstract" | "title";   // title: PubMed has no abstract text and no full text was found
@@ -184,12 +193,12 @@ export type VerifyResult = {
   basis: Basis | null;           // what of the paper was read
   windows: number;               // model requests over the paper (1 unless windowed)
   glyphs_unresolved: number;     // numbers of the claim that stand next to a symbol the PDF's font lost (−, ±, ≤ …) in the full text: above 0, this verdict touched a lost symbol
-  superseded: boolean | null;    // the claim uses a figure a stored correction replaced; null when the paper has no stored correction
+  corrections: number;           // stored corrections of the paper the claim was judged against (0: none stored)
   model: string | null;
   error?: string;
 };
 
-export type Paper = { id: string; basis: Basis; text: string; abstract?: string } | { id: string; error: string };   // abstract: beside a full text, the record with PubMed's abstract
+export type Paper = { id: string; basis: Basis; text: string; abstract?: string; corrections?: string; corrections_n?: number } | { id: string; error: string };   // abstract: beside a full text, the record with PubMed's abstract; corrections: the stored corrections as one text
 
 export async function readPaper(raw: string, libraryDir = FH_EVIDENCE_DIR): Promise<Paper> {
   const p = parseId(raw);
@@ -198,8 +207,10 @@ export async function readPaper(raw: string, libraryDir = FH_EVIDENCE_DIR): Prom
   if (!entryExists(paths)) return { id: p.requested, error: "not in library" };
   const full = existsSync(paths.fulltextMd);
   const meta = readMeta(paths);
-  if (full) return { id: p.requested, basis: "full_text", text: readFileSync(paths.fulltextMd, "utf8"), ...(meta.has_abstract && existsSync(paths.md) ? { abstract: readFileSync(paths.md, "utf8") } : {}) };
-  return { id: p.requested, basis: meta.has_abstract ? "abstract" : "title", text: readFileSync(paths.md, "utf8") };
+  const cs = readCorrections(paths);
+  const corr = cs.length ? { corrections: correctionsText(cs), corrections_n: cs.length } : {};
+  if (full) return { id: p.requested, basis: "full_text", text: splitLegacyBlock(readFileSync(paths.fulltextMd, "utf8")).text, ...(meta.has_abstract && existsSync(paths.md) ? { abstract: readFileSync(paths.md, "utf8") } : {}), ...corr };
+  return { id: p.requested, basis: meta.has_abstract ? "abstract" : "title", text: readFileSync(paths.md, "utf8"), ...corr };
 }
 
 // A lost symbol (#95). A PDF font without a character map leaves a control character where the
@@ -235,7 +246,7 @@ export const LOST_SYMBOL = "the claim's number is in the text, but the PDF's fon
 //   error         the call cannot run: claim empty, names a source or is
 //                 compound; paper not in the library; no model; model failing
 export async function verifyClaim(claim: string, id: string, cfg: VerifyConfig | null, decide: Decide | null, read: (id: string) => Paper | Promise<Paper> = readPaper): Promise<VerifyResult> {
-  const out: VerifyResult = { claim, id, verdict: "error", reason: null, score: null, basis: null, windows: 0, glyphs_unresolved: 0, superseded: null, model: cfg?.model ?? null };
+  const out: VerifyResult = { claim, id, verdict: "error", reason: null, score: null, basis: null, windows: 0, glyphs_unresolved: 0, corrections: 0, model: cfg?.model ?? null };
   const words = claim.trim().split(/\s+/).filter(Boolean).length;
   if (!words) return { ...out, error: "claim empty" };
   // Three words make a finding ("Folate lowers homocysteine", "PPI-1011 is investigational"); two do not ("Visual recovery").
@@ -251,20 +262,17 @@ export async function verifyClaim(claim: string, id: string, cfg: VerifyConfig |
   out.basis = paper.basis;
   out.glyphs_unresolved = paper.basis === "full_text" ? glyphsAtClaim(claim, paper.text) : 0;
   if (paper.basis === "title") return { ...out, verdict: "not_supported", reason: NOTHING_TO_VERIFY };
-  const ws = windows(paper.text, cfg.window_chars);
+  out.corrections = paper.corrections ? paper.corrections_n ?? 1 : 0;
+  const question = paper.corrections ? QUESTION + CORRECTED : QUESTION;
+  const ws = correctedWindows(paper.text, paper.corrections, cfg.window_chars);
   out.windows = ws.length;
   try {
     let score = 0;
     for (const w of ws) {
-      const a = await decide({ paper: w, statement: claim }, { backed: { type: "noul", instructions: QUESTION } });
+      const a = await decide({ paper: w, statement: claim }, { backed: { type: "noul", instructions: question } });
       score = Math.max(score, a.backed?.noul ?? 0);
     }
     out.score = score;
-    const corrected = correctedText(paper.text);
-    if (corrected) {
-      const a = await decide({ corrected, statement: claim }, { superseded: { type: "noul", instructions: SUPERSEDED } });
-      out.superseded = (a.superseded?.noul ?? 0) >= 0.5;
-    }
   } catch (e) {
     return { ...out, error: e instanceof Error ? e.message : String(e) };
   }
@@ -273,12 +281,12 @@ export async function verifyClaim(claim: string, id: string, cfg: VerifyConfig |
     try {
       if (paper.abstract) {
         let score = 0;
-        for (const w of windows(paper.abstract, cfg.window_chars)) { out.windows++; score = Math.max(score, (await decide({ paper: w, statement: claim }, { backed: { type: "noul", instructions: QUESTION } })).backed?.noul ?? 0); }
+        for (const w of correctedWindows(paper.abstract, paper.corrections, cfg.window_chars)) { out.windows++; score = Math.max(score, (await decide({ paper: w, statement: claim }, { backed: { type: "noul", instructions: question } })).backed?.noul ?? 0); }
         if (score >= cfg.threshold) return { ...out, verdict: "supported", score, basis: "abstract" };
       }
       const bare = withoutSymbols(claim);
       let score = 0;
-      for (const w of windows(paper.text.replace(UNRESOLVED_GLYPH, ""), cfg.window_chars)) { out.windows++; score = Math.max(score, (await decide({ paper: w, statement: bare }, { backed: { type: "noul", instructions: QUESTION } })).backed?.noul ?? 0); }
+      for (const w of correctedWindows(paper.text.replace(UNRESOLVED_GLYPH, ""), paper.corrections, cfg.window_chars)) { out.windows++; score = Math.max(score, (await decide({ paper: w, statement: bare }, { backed: { type: "noul", instructions: question } })).backed?.noul ?? 0); }
       if (score >= cfg.threshold) return { ...out, verdict: "unverifiable", reason: LOST_SYMBOL };
     } catch (e) {
       return { ...out, error: e instanceof Error ? e.message : String(e) };

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 // Where the library lives: FH_EVIDENCE_DIR, else /evidence when it exists (the
@@ -10,6 +10,26 @@ export const FH_EVIDENCE_DIR: string = (() => {
   if (existsSync("/evidence")) return "/evidence";
   return resolve("evidence");
 })();
+
+// Can the library folder be written? One small file, written and removed (the folder is created when it
+// is not there). null: yes. Everything the server does stores into the library, so a server whose folder
+// cannot be written offers fh_info alone, which says so (#93, 2026-11-22: a client that only sees
+// "failed to connect" learns nothing; before this the first write failed wherever it happened).
+export function libraryProblem(dir: string): string | null {
+  const probe = join(dir, `.write-test-${process.pid}`);
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(probe, "");
+    unlinkSync(probe);
+    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    const why = code === "EACCES" || code === "EPERM" ? "permission denied" : code === "EROFS" ? "read-only file system" : code === "ENOSPC" ? "no space left on the device"
+      : code === "ENOTDIR" ? "a part of the path is a file, not a folder" : e instanceof Error ? e.message : String(e);
+    return `the library folder ${dir} cannot be written: ${why}`;
+  }
+}
+export const LIBRARY_PROBLEM: string | null = libraryProblem(FH_EVIDENCE_DIR);
 
 // Layout: <type>/<L1>/<L2>/<number>/ — L1 is the number without its last six
 // digits, L2 without its last four (entryDirRel below). Short numbers fall
@@ -36,6 +56,7 @@ export type EntryPaths = {
   meta: string;       // …/pmid-30955454-meta.md
   fulltextMd: string; // …/pmid-30955454-fulltext.md
   fulltextRaw: (format: string) => string; // …/pmid-30955454-fulltext.<xml|html|pdf>
+  correction: (id: string) => string;     // …/pmid-30955454-correction-<notice's PMID | pubmed>.md (src/entry.ts: corrections)
 };
 
 export function entryPaths(libraryDir: string, type: string, num: string): EntryPaths {
@@ -50,5 +71,6 @@ export function entryPaths(libraryDir: string, type: string, num: string): Entry
     meta: join(entryDir, `${entry}-meta.md`),
     fulltextMd: join(entryDir, `${entry}-fulltext.md`),
     fulltextRaw: (format: string) => join(entryDir, `${entry}-fulltext.${format}`),
+    correction: (id: string) => join(entryDir, `${entry}-correction-${id}.md`),
   };
 }

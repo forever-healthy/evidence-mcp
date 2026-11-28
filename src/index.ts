@@ -13,15 +13,21 @@ import { abandonAll } from "./race.js";
 import { log, migrateLogName } from "./log.js";
 import { migrateWalls } from "./walls.js";
 import { startStats } from "./stats.js";
-import { buildLabel, INSTRUCTIONS, localBuild, pkg, registerTools } from "./tools.js";
+import { BROKEN_INSTRUCTIONS, buildLabel, INSTRUCTIONS, localBuild, pkg, registerTools } from "./tools.js";
+import { LIBRARY_PROBLEM } from "./layout.js";
 import { devFeatures } from "./devfeatures.js";
 import { dataciteProblems } from "./datacite.js";
 
 const server = new McpServer(
   { name: pkg.name, version: pkg.version },
-  { instructions: INSTRUCTIONS },
+  { instructions: LIBRARY_PROBLEM ? BROKEN_INSTRUCTIONS(LIBRARY_PROBLEM) : INSTRUCTIONS },
 );
 registerTools(server);
+// Nothing below can be written either: say it where the client's log shows it, and serve fh_info.
+if (LIBRARY_PROBLEM) {
+  console.error(`evidence-mcp: ${LIBRARY_PROBLEM} — only fh_info is offered`);
+  await server.connect(new StdioServerTransport());
+} else {
 startStats({ name: pkg.name, version: localBuild ?? pkg.version });   // this process's cache counters, published as <library>/.servers/<host>-<pid>.json for the TUI
 migrateLogName();
 migrateWalls();
@@ -33,3 +39,4 @@ for (const problem of [...resolveTiers().problems, ...verifyProblems(), ...(evid
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+}

@@ -1,4 +1,4 @@
-import { checkFulltext } from "../checks.js";
+import { checkFulltext, checkNotice } from "../checks.js";
 import { parseJats, renderFulltextMd } from "../jats.js";
 import { contactEmail } from "../contact.js";
 import { fetchText } from "../http.js";
@@ -27,7 +27,7 @@ export const pmc: Tier = {
     const doc = parseJats(xml);
     if (!doc.hasBody) return miss(this.name, "no body");
     const md = renderFulltextMd(doc, p.headLine);
-    const check = checkFulltext(md, p.title);
+    const check = p.noticeOf ? checkNotice(md, p.title, undefined, p.doi, p.noticeOf) : checkFulltext(md, p.title);
     if (!check.ok) return miss(this.name, check.reason);
     return { ok: true, tier: this.name, format: "xml", raw: xml, md, version: "published" };
   },

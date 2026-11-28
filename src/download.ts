@@ -1,4 +1,4 @@
-import { checkFulltext, isWallPage, proseWords, anotherDocument } from "./checks.js";
+import { checkFulltext, checkNotice, isWallPage, proseWords, anotherDocument } from "./checks.js";
 import { downNote, hostState } from "./hosts.js";
 import { htmlToMarkdown } from "./html.js";
 import { DOWNLOAD_HEADERS, fetchBytes, toHttps } from "./http.js";
@@ -253,7 +253,7 @@ export async function convertBytes(p: Paper, bytes: Buffer, contentType = ""): P
     // Page images with no text layer (a printed page holds 2000–5000 characters;
     // a scan's layer, if any, is the title block). Nothing to convert, and OCR
     // output would not serve the model either.
-    if ((stats.pages ?? 0) >= 1 && (stats.chars ?? 0) < 500 * (stats.pages ?? 1)) return { ok: false, reason: "scanned pdf", format };
+    if ((stats.pages ?? 0) >= 1 && (stats.chars ?? 0) < (p.noticeOf ? 150 : 500) * (stats.pages ?? 1)) return { ok: false, reason: "scanned pdf", format };
   } else {
     const text = bytes.toString("utf8");
     if (isWallPage(text)) return { ok: false, reason: "wall page" };
@@ -283,7 +283,7 @@ export async function convertBytes(p: Paper, bytes: Buffer, contentType = ""): P
   // HTML: the title may sit in a <header> or <title> the converter drops — look in the raw page text too.
   const rawText = format === "html" ? stripTags(stripScripts(bytes.toString("utf8")), " ") : undefined;
   // A Markdown source, like a PDF, is a document and not a page about one: the title at its start and an article's prose, headings as they are.
-  const check = checkFulltext(content, p.title, rawText, p.doi, format === "xml", format === "pdf" || format === "md");
+  const check = p.noticeOf ? checkNotice(content, p.title, rawText, p.doi, p.noticeOf) : checkFulltext(content, p.title, rawText, p.doi, format === "xml", format === "pdf" || format === "md");
   if (!check.ok) return { ok: false, reason: describe(check.reason, format, content), format };
   // It names the paper — but is it the paper? No sentence of the abstract in it: its supplement, or another document (#7).
   const body = content.startsWith(p.headLine) ? content.slice(p.headLine.length) : content.replace(p.headLine, "");

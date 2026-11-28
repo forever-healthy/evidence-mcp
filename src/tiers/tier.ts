@@ -13,6 +13,7 @@ export type Paper = {
   headLine: string;      // the metadata line under the title in every .md
   abstract?: string | null;   // the stored abstract's text, where there is one: a full text is checked against it (#7)
   doiLink?: string | null;    // where the DOI leads, for a DOI only doi.org knows (not PubMed, not Crossref): the doi-link tier's page
+  noticeOf?: { title: string; doi: string | null };   // set: this is a correction notice of that paper — a few sentences, checked as a notice (checkNotice), not as an article
 };
 
 export type TierHit = {

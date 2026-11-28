@@ -28,6 +28,7 @@ export type Meta = {
   publication_types: string[];
   retracted: boolean;            // "Retracted Publication" type, or a retraction notice in corrections
   corrections: Correction[];     // PubMed's notices about this paper
+  corrections_fetched?: string;  // the notices' texts: "<date> <notice PMID>:<stored|final|retry> …" (src/notices.ts); absent until tried
   coi: string | null;            // PubMed's conflict-of-interest statement, verbatim; null when the record has none
   funding: string[];             // PubMed's grant agencies; [] when the record lists none
   has_abstract: boolean;         // PubMed carries abstract text (letters, editorials, old papers often have none)
@@ -185,6 +186,7 @@ export function renderMeta(m: Meta): string {
     ["publication_types", m.publication_types.join("; ")],
     ["retracted", m.retracted ? "yes" : "no"],
     ...m.corrections.map((c): [string, string] => ["corrections", renderCorrection(c)]),
+    ...(m.corrections_fetched ? [["corrections_fetched", m.corrections_fetched] as [string, string]] : []),
     ["coi", m.coi === null ? "" : JSON.stringify(m.coi)],
     ["funding", m.funding.length ? JSON.stringify(m.funding) : ""],   // a JSON array: a statement may hold semicolons
     ["has_abstract", m.has_abstract ? "yes" : "no"],
@@ -288,7 +290,7 @@ export function readMeta(p: EntryPaths): Meta {
     first_author: opt(fm.first_author), year: opt(fm.year),
     publication_types: splitPublicationTypes(fm.publication_types),
     retracted: fm.retracted === "yes" || corrections.some(isRetractionNotice),
-    corrections, coi, funding,
+    corrections, ...(fm.corrections_fetched ? { corrections_fetched: fm.corrections_fetched } : {}), coi, funding,
     has_abstract: fm.has_abstract ? fm.has_abstract === "yes" : !abstractMissing(p),
     level: (fm.level === "full_text" ? "full_text" : "abstract"),
     version: opt(fm.version), files: list(fm.files),
@@ -337,13 +339,14 @@ export function copyEntry(from: EntryPaths, to: EntryPaths): Meta {
 
 // citable is the one thing the auditor checks; the comment explains it. Not
 // citable: retracted (a retraction notice's citation, else the publication
-// type), or nothing to read (title only). Citable with a comment: an erratum (its severity is not assessed yet),
-// an expression of concern, a newer version that supersedes this one.
+// type), or nothing to read (title only). Citable with a comment: an erratum (with whether its text is stored: the
+// notice, or PubMed's corrected abstract sentences — readable as section "Corrections", and what fh_verify_claim
+// judges a claim against), an expression of concern, a newer version that supersedes this one.
 // A record with nothing to read — no abstract text and no full text — is not
 // evidence: nothing about it can be verified. A full text found later makes it citable.
 export const NOTHING_TO_VERIFY = "no abstract and no full text: nothing to verify";
 
-export function citability(m: Meta): { citable: boolean; comment: string | null } {
+export function citability(m: Meta, stored: ReadonlySet<string> = new Set()): { citable: boolean; comment: string | null } {
   const of = (t: Correction["type"]) => m.corrections.filter((c) => c.type === t);
   const cite = (c: Correction) => `${c.source}${c.pmid ? ` (pmid:${c.pmid})` : ""}`;
   if (m.retracted) {
@@ -352,7 +355,7 @@ export function citability(m: Meta): { citable: boolean; comment: string | null 
   }
   if (m.level !== "full_text" && !m.has_abstract) return { citable: false, comment: NOTHING_TO_VERIFY };
   const notes = [
-    ...of("erratum_in").map((c) => `erratum, not assessed: ${cite(c)}`),
+    ...of("erratum_in").map((c) => `erratum, ${c.pmid && stored.has(c.pmid) ? "correction stored" : stored.has(PUBMED_CORRECTION) ? "corrected abstract sentences stored" : "correction text not stored"}: ${cite(c)}`),
     ...of("expression_of_concern_in").map((c) => `expression of concern: ${cite(c)}`),
     ...of("update_in").map((c) => `superseded by a newer version: ${cite(c)}`),
   ];
@@ -361,9 +364,7 @@ export function citability(m: Meta): { citable: boolean; comment: string | null 
 
 export function statusFromMeta(p: EntryPaths, m: Meta, base: Status): Status {
   const full = existsSync(p.fulltextMd) ? readFileSync(p.fulltextMd, "utf8") : null;
-  const cit = citability(m);
-  // An erratum whose corrected sentences are stored is no longer "not assessed".
-  if (full?.includes(`\n${CORRECTED_HEADING}\n`) && cit.comment) cit.comment = cit.comment.replace(/erratum, not assessed: /g, "erratum, corrected figures stored (Corrected in PubMed abstract): ");
+  const cit = citability(m, new Set(readCorrections(p).map((c) => c.id)));
   return {
     ...base,
     entry: p.entry, entry_dir: p.entryDir,
@@ -403,7 +404,8 @@ export function writeEntry(p: EntryPaths, r: PubmedRecord, xml: string, converte
   mkdirSync(p.entryDir, { recursive: true });
   writeAtomic(p.xml, xml);
   writeAtomic(p.md, renderAbstractMd(r));
-  const meta = metaFromRecord(r, [basename(p.xml), basename(p.md)], converter);
+  syncPubmedCorrection(p);
+  const meta = metaFromRecord(r, withCorrectionFiles(p, [basename(p.xml), basename(p.md)]), converter);
   writeMeta(p, meta);
   return meta;
 }
@@ -414,9 +416,9 @@ export function writeEntry(p: EntryPaths, r: PubmedRecord, xml: string, converte
 // the attempts are not touched.
 export function refreshRecord(p: EntryPaths, m: Meta, r: PubmedRecord, xml: string): Meta {
   writeAtomic(p.xml, xml);
-  syncCorrectedBlock(p);   // a correction that appeared since reaches the full text too
+  syncPubmedCorrection(p);   // a correction that appeared since is stored too
   const next: Meta = {
-    ...m,
+    ...m, files: withCorrectionFiles(p, m.files),
     pmcid: r.pmcid ?? m.pmcid, doi: r.doi ?? m.doi,
     publication_types: r.publicationTypes, retracted: isRetracted(r), corrections: r.corrections,
     coi: r.coi ?? m.coi, funding: r.funding.length ? r.funding : m.funding,   // the paper's own statements stay when PubMed has none
@@ -464,13 +466,23 @@ export function declarationsFromMd(md: string): { coi: string | null; funding: s
   return { coi, funding };
 }
 
-// Corrected in PubMed's abstract: NLM updates the abstract after an erratum
-// and marks each corrected sentence "[corrected]"; a full text fetched from
-// the publisher often predates it (DETAIL, pmid:15516696: the 2004 PDF has
-// −17.9, the abstract −17.5 [corrected]). Those sentences are copied to the
-// end of the full text under one fixed heading, so fh_verify_claim and
-// fh_library_read see the corrected figures next to the original ones.
-export const CORRECTED_HEADING = "## Corrected in PubMed abstract";
+// --- corrections ------------------------------------------------------------
+// A correction of a paper is one object in its entry, whatever its source: <entry>-correction-<id>.md.
+// - <id> a PMID: the journal's notice (erratum), fetched like a paper (src/notices.ts).
+// - <id> "pubmed": the sentences NLM corrected in PubMed's abstract and marked "[corrected]" — a
+//   full text fetched from the publisher often predates them (DETAIL, pmid:15516696: the 2004 PDF
+//   has −17.9, the abstract −17.5 [corrected]).
+// The paper's own files stay what their source gave. A read names the corrections in one line and
+// gives them as section "Corrections"; fh_verify_claim puts them in front of the paper's text
+// (src/verify/verify.ts). Until 2026-11-28 the corrected sentences were a block at the end of the
+// full text ("## Corrected in PubMed abstract"): still read from there as the "pubmed" correction
+// (LEGACY_HEADING), and moved out when the entry is next written.
+export const PUBMED_CORRECTION = "pubmed";
+const LEGACY_HEADING = "## Corrected in PubMed abstract";
+// The wording decides: with "the stored text may predate the correction" the decision model passed DETAIL's old figure
+// (0.55, and 0.48 for the old difference); with this, 0.22 and 0.19, the corrected figure 1.00 (2026-11-28).
+const PUBMED_LABEL = "Correction (erratum), as PubMed's abstract now reads";
+const PUBMED_NOTE = "Where the paper's text differs, it is the uncorrected original. Corrected, it reads:";
 export function correctedSentences(r: PubmedRecord): string[] {
   const out: string[] = [];
   for (const a of r.abstract) {
@@ -481,28 +493,78 @@ export function correctedSentences(r: PubmedRecord): string[] {
   }
   return out.filter(Boolean);
 }
-export function withCorrectedBlock(md: string, sentences: string[]): string {
-  const base = md.split(`\n${CORRECTED_HEADING}\n`)[0].trimEnd();
-  if (!sentences.length) return base + "\n";
-  return `${base}\n\n${CORRECTED_HEADING}\n\nNLM corrected these sentences of the abstract after an erratum; the text above may predate the correction.\n\n${sentences.join("\n\n")}\n`;
+export const renderPubmedCorrection = (sentences: string[]) => `# ${PUBMED_LABEL}\n\n${PUBMED_NOTE}\n\n${sentences.join("\n\n")}\n`;
+// A full text without the block of the old layout, and the block's sentences (null: it has none).
+export function splitLegacyBlock(md: string): { text: string; corrected: string | null } {
+  const i = md.indexOf(`\n${LEGACY_HEADING}\n`);
+  if (i < 0) return { text: md, corrected: null };
+  const corrected = md.slice(i + LEGACY_HEADING.length + 2).split("\n").filter((l) => l.trim() && !/^NLM corrected these sentences/.test(l)).join("\n\n").trim();
+  return { text: md.slice(0, i).trimEnd() + "\n", corrected: corrected || null };
 }
-// The block brought up to date with the stored PubMed record; a no-op for an
-// entry without full text, without a record, or without corrected sentences.
-export function syncCorrectedBlock(p: EntryPaths): void {
-  if (!existsSync(p.fulltextMd) || !existsSync(p.xml)) return;
+// The "pubmed" correction brought up to date with the stored PubMed record: written, replaced, or
+// removed when PubMed no longer marks a sentence. A full text of the old layout loses its block.
+export function syncPubmedCorrection(p: EntryPaths): void {
+  if (existsSync(p.fulltextMd)) {
+    const md = readFileSync(p.fulltextMd, "utf8"), { text, corrected } = splitLegacyBlock(md);
+    if (corrected !== null || text !== md) writeAtomic(p.fulltextMd, text);
+  }
+  if (!existsSync(p.xml)) return;
   let r: PubmedRecord | null; try { r = parsePubmedXml(readFileSync(p.xml, "utf8")); } catch { return; }
   if (!r) return;
-  const md = readFileSync(p.fulltextMd, "utf8");
-  const next = withCorrectedBlock(md, correctedSentences(r));
-  if (next !== md) writeAtomic(p.fulltextMd, next);
+  const file = p.correction(PUBMED_CORRECTION), sentences = correctedSentences(r);
+  if (!sentences.length) { try { unlinkSync(file); } catch { /* none stored */ } return; }
+  const next = renderPubmedCorrection(sentences);
+  if (!existsSync(file) || readFileSync(file, "utf8") !== next) writeAtomic(file, next);
+}
+
+// The corrections stored for an entry: the notices by PMID, then PubMed's corrected sentences.
+// `text`: the file without its title line. `label`: what a reader is told it is.
+export type StoredCorrection = { id: string; file: string; label: string; text: string };
+export function readCorrections(p: EntryPaths): StoredCorrection[] {
+  const prefix = `${p.entry}-correction-`;
+  let names: string[]; try { names = readdirSync(p.entryDir).filter((n) => n.startsWith(prefix) && n.endsWith(".md")); } catch { return []; }
+  const out: StoredCorrection[] = [];
+  for (const n of names.sort()) {
+    const id = n.slice(prefix.length, -3);
+    let md: string; try { md = readFileSync(join(p.entryDir, n), "utf8"); } catch { continue; }
+    const title = /^# ([^\n]*)\n/.exec(md)?.[1] ?? "";
+    out.push({ id, file: n, label: id === PUBMED_CORRECTION ? PUBMED_LABEL : `Correction notice${title ? `: ${title}` : ""} (pmid:${id})`, text: md.replace(/^# [^\n]*\n+/, "").trim() });
+  }
+  out.sort((a, b) => Number(a.id === PUBMED_CORRECTION) - Number(b.id === PUBMED_CORRECTION));
+  if (!out.some((c) => c.id === PUBMED_CORRECTION) && existsSync(p.fulltextMd)) {
+    let corrected: string | null = null; try { corrected = splitLegacyBlock(readFileSync(p.fulltextMd, "utf8")).corrected; } catch { /* unreadable: no correction */ }
+    if (corrected) out.push({ id: PUBMED_CORRECTION, file: basename(p.fulltextMd), label: PUBMED_LABEL, text: `${PUBMED_NOTE}\n\n${corrected}` });
+  }
+  return out;
+}
+// One text of all corrections, each under its label: the "Corrections" section of a read, and what the decision model gets.
+export const correctionsText = (cs: StoredCorrection[]): string => cs.map((c) => `### ${c.label}\n\n${c.text}`).join("\n\n");
+// An entry's file list with the correction files that are on disk.
+export function withCorrectionFiles(p: EntryPaths, files: string[]): string[] {
+  const prefix = `${p.entry}-correction-`;
+  let names: string[]; try { names = readdirSync(p.entryDir).filter((n) => n.startsWith(prefix) && n.endsWith(".md")).sort(); } catch { names = []; }
+  return [...files.filter((f) => !f.startsWith(prefix)), ...names];
+}
+// The line every read of a paper with a correction starts with (null: the paper has none): that
+// there is one, and how to read it — or that its text is not stored.
+export function correctionNote(m: Pick<Meta, "corrections">, stored: StoredCorrection[]): string | null {
+  const errata = m.corrections.filter((c) => c.type === "erratum_in");
+  if (!errata.length && !stored.length) return null;
+  const have = new Set(stored.map((c) => c.id));
+  const missing = errata.filter((c) => !(c.pmid && have.has(c.pmid)));
+  const cite = (c: Correction) => `${c.source}${c.pmid ? ` (pmid:${c.pmid})` : ""}`;
+  const n = Math.max(errata.length, stored.filter((c) => c.id !== PUBMED_CORRECTION).length) || 1;
+  const head = `This paper was corrected after publication (${n} correction${n === 1 ? "" : "s"}${errata.length ? `: ${errata.map(cite).join("; ")}` : ""}).`;
+  if (!stored.length) return `${head} The correction's text is not stored: the text read here may hold figures that were corrected.`;
+  return `${head} Read section "Corrections" for ${stored.length === 1 ? "it" : "them"}: where a correction differs from the text read here, the correction counts.${missing.length && have.size && !(have.size === 1 && have.has(PUBMED_CORRECTION)) ? ` Not stored: ${missing.map(cite).join("; ")}.` : ""}`;
 }
 
 export function applyFulltext(p: EntryPaths, m: Meta, hit: TierHit, converter: string): Meta {
   const raw = p.fulltextRaw(hit.format === "md" ? "source.md" : hit.format);   // -fulltext.md is the checked Markdown itself
   writeAtomic(raw, hit.raw);
   writeAtomic(p.fulltextMd, hit.md);
-  syncCorrectedBlock(p);
-  const files = [...m.files.filter((f) => !f.includes("-fulltext.")), basename(raw), basename(p.fulltextMd)];
+  syncPubmedCorrection(p);
+  const files = withCorrectionFiles(p, [...m.files.filter((f) => !f.includes("-fulltext.")), basename(raw), basename(p.fulltextMd)]);
   const own = declarationsFromMd(hit.md);
   const next: Meta = { ...m, level: "full_text", version: hit.version, files, retrieved_by: hit.tier, retrieved_date: today(), converted_by: converter,
     coi: m.coi ?? own.coi, funding: m.funding.length ? m.funding : own.funding };

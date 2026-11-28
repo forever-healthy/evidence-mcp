@@ -1,13 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { z } from "zod";
-import { applyFulltext, copyEntry, daysSince, emptyStatus, entryExists, fulltextNeverTried, readAbstractText, readHeadLine, readMeta, readStatus, recordAttempts, refreshRecord, statusFromMeta, today, writeEntry, writeMeta, type Meta, type Status } from "./entry.js";
+import { applyFulltext, copyEntry, daysSince, emptyStatus, entryExists, fulltextNeverTried, readAbstractText, readHeadLine, readMeta, readStatus, recordAttempts, refreshRecord, statusFromMeta, today, writeEntry, writeMeta, readCorrections, correctionsText, correctionNote, splitLegacyBlock, type Meta, type Status } from "./entry.js";
 import { settings } from "./config.js";
 import { attemptLabel, fulltextCascade } from "./cascade.js";
 import type { EntryPaths } from "./layout.js";
 import { parseId } from "./ids.js";
-import { entryPaths, FH_EVIDENCE_DIR } from "./layout.js";
+import { entryPaths, FH_EVIDENCE_DIR, LIBRARY_PROBLEM } from "./layout.js";
 import { fetchPubmedXml, isRetractionNotice, parsePubmedXml, type Correction } from "./pubmed.js";
+import { fetchNotices, storeNotices } from "./notices.js";
 import { COUNTS_MAX_AGE_MS, libraryCounts, libraryInfo } from "./info.js";
 import { assembleDeclarations, findSections, outline, readSection, search, type SearchResult } from "./read.js";
 import { HOST, LOG_FILE, log } from "./log.js";
@@ -74,6 +75,8 @@ export const buildLabel = `${pkg.name} ${localBuild ?? pkg.version}`;
 // initialize (the MCP `instructions` field). This is the one place to explain,
 // up front, what the library is and how the tools fit together — so an agent
 // can use it without having to infer everything from tool names.
+// What a client reads instead of INSTRUCTIONS when the library folder cannot be written.
+export const BROKEN_INSTRUCTIONS = (problem: string): string => `evidence-mcp is not working: ${problem}. It offers fh_info alone, which reports this. Tell the user; after the folder (FH_EVIDENCE_DIR) is fixed the server must be started again.`;
 export const INSTRUCTIONS = `evidence-mcp keeps a local library of scientific articles, FDA drug labels, clinical trial records and web pages, so you can check what a source actually says. Each record is downloaded once, stored as Markdown and read in small pieces: answers are small JSON, the document never enters your context — except fh_fetch_url, the standard fetch tool with a cache.
 
 IDs — "type:value", one per call (fh_pubmed_fetch_articles: up to 200 PMIDs)
@@ -95,6 +98,7 @@ Rules
 - Many articles to look over: fh_library_read with abstract_only: true for each, then without it only where the full text is needed.
 - level: "full_text", "abstract" or "title". fulltext "not tried": stored from PubMed alone; the next read without abstract_only, verify or add searches for the full text.
 - citable false: retracted, or nothing to read; comment says which, corrections lists the notices.
+- A corrected paper (erratum): every fh_library_read answer carries correction, one line; fh_library_read with section "Corrections" gives the stored correction texts. fh_verify_claim judges against the paper as corrected.
 - "pmid not found" and the like: no service knows the ID; remembered for a day. "invalid id": the ID is malformed.
 - fh_library_add, fh_library_read and fh_verify_claim may run in parallel; calls on the same missing record share one add.
 - Answers leave out null fields and empty lists and echo nothing you sent.
@@ -186,6 +190,12 @@ export function registerTools(server: McpServer): void {
     if (t) (t as { annotations?: unknown }).annotations = TOOL_ANNOTATIONS[a[0] as string];
     return t;
   };
+  // The library folder cannot be written: fh_info alone, saying so (src/layout.ts).
+  if (LIBRARY_PROBLEM) {
+    server.tool("fh_info", "Why this server offers no other tool: its library folder cannot be written. One JSON answer, no arguments: package, version, evidence_dir, host, error (the reason). After the folder is fixed the server must be started again.", {},
+      async () => ({ content: [{ type: "text" as const, text: compact({ package: pkg.name, version: localBuild ?? pkg.version, evidence_dir: FH_EVIDENCE_DIR, host: HOST, error: `${LIBRARY_PROBLEM} — fix the folder (FH_EVIDENCE_DIR) and start the server again; until then it offers no other tool` }) }] }));
+    return;
+  }
   const SECTIONS = mapTables().sections.map((x) => x.name).join(", ");   // the map's sections, as the discovery prompt in force sets them
   // IDs are "type:value" (pmid:30955454, doi:10.…, pmc:PMC…, nct:NCT…); bare
   // digits count as pmid. One ID per call — no batches (the GitHub issues for what is not).
@@ -284,7 +294,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     "fh_library_add",
-    "Download and store one record — an article (pmid:, doi:), a drug label (dailymed:<set ID>) or a trial record (nct:<8 digits>) — and return its status JSON (fields: fh_library_status). An article gets its record, abstract and correction notices from PubMed (Crossref for a DOI PubMed does not index), then the full text from the configured sources; a label or trial record is stored as a full text. A stored full text is returned without any download; an abstract-level record retries only sources that failed transiently; a record older than 30 days gets its notices re-read. Use it to fill the library ahead or to try again for a full text: fh_library_read and fh_verify_claim add a missing record themselves; a web page is fh_fetch_url's. No full text found is not an error: the status says level abstract (or title). error: a malformed ID, an ID its registry does not have, or the registry not answering.",
+    "Download and store one record — an article (pmid:, doi:), a drug label (dailymed:<set ID>) or a trial record (nct:<8 digits>) — and return its status JSON (fields: fh_library_status). An article gets its record, abstract and correction notices from PubMed (Crossref for a DOI PubMed does not index), then the full text and the texts of its correction notices from the configured sources; a label or trial record is stored as a full text. A stored full text is returned without any download; an abstract-level record retries only sources that failed transiently; a record older than 30 days gets its notices re-read. Use it to fill the library ahead or to try again for a full text: fh_library_read and fh_verify_claim add a missing record themselves; a web page is fh_fetch_url's. No full text found is not an error: the status says level abstract (or title). error: a malformed ID, an ID its registry does not have, or the registry not answering.",
     { id: idSchema },
     ({ id }) => addEntry(id)
   );
@@ -344,6 +354,7 @@ export function registerTools(server: McpServer): void {
       if (parsed.type === "dailymed") return json(await addLabel(`dailymed:${parsed.id}`, parsed.id!, paths, status));
       if (parsed.type === "nct") return json(await addStudy(`nct:${parsed.id}`, `NCT${parsed.id}`, paths, status));
       let meta: Meta, ran = false;
+      const note = (line: string) => log("add", parsed.requested, line), alert = (message: string) => log("add", parsed.requested, `!! ${message}`);
       const entryExistedBefore = entryExists(paths);
       if (entryExistedBefore) {
         meta = readMeta(paths);
@@ -375,7 +386,7 @@ export function registerTools(server: McpServer): void {
         }
         if (meta.level === "full_text") {
           log("add", parsed.requested, `exists level=full_text retrieved_by=${meta.retrieved_by}${noticeTag(meta)} ${meta.doi ? `doi:${meta.doi}` : "no-doi"}`);
-          return finish(meta);
+          return finish(storeNotices(paths, meta, await fetchNotices(paths, meta, alert), note));
         }
         log("add", parsed.requested, `exists level=${levelWord(meta)}${noticeTag(meta)} ${meta.doi ? `doi:${meta.doi}` : "no-doi"}`);
       } else if (isDoi) {
@@ -410,7 +421,10 @@ export function registerTools(server: McpServer): void {
 
       // An existing abstract entry with nothing to retry ends with its "exists"
       // line, like a full_text entry; "done" closes a cascade that ran.
+      // The texts of its correction notices, fetched beside the paper's own full text and stored after it (src/notices.ts).
+      const notices = fetchNotices(paths, meta, alert);
       ({ meta, ran } = await completeFulltext(paths, meta, parsed.requested));
+      meta = storeNotices(paths, meta, await notices, note);
       if (entryExistedBefore && !ran) return finish(meta);
       const secs = `${((Date.now() - t0) / 1000).toFixed(1).padStart(4, "0")}s`;   // "08.3s", like the verify lines
       log("add", parsed.requested, `done ${secs} level=${levelWord(meta)} retrieved_by=${meta.retrieved_by}`);
@@ -444,6 +458,7 @@ export function registerTools(server: McpServer): void {
       "One piece of a stored document's Markdown, never the whole. Three ways to ask:",
       "- no section, no query: the outline, headings with word counts (full text, or abstract only).",
       "- section: that heading's own text, capped at max_chars, its subsections listed. The heading matches as a case-insensitive substring; a repeated heading as \"Participants [3/12]\". \"Abstract\" on a full text without one: the stored abstract; \"Declarations\": funding, conflicts of interest, acknowledgements, ethics.",
+      "- section \"Corrections\": the stored corrections of a corrected paper (the journal's notices, PubMed's corrected abstract sentences). Every answer for such a paper carries correction, one line saying so.",
       "- query: the passages holding every term, best first, at most max_hits (more: how many further passages match), each a window of at most 1000 chars with its section. Case, accents, hyphens, plurals and -ed/-ing forms match; a matching table row comes with its header row. partial: true with missing_terms when no passage holds them all. With section: inside that section.",
       "A document not yet in the library is downloaded into it first (added: true): the library is this server's cache of sources, the only thing a read writes. abstract_only: true reads only the abstract, at once: use it whenever the abstract is enough (screening, design, size, main finding). Without it, an article whose full text was never searched for gets that search first (seconds, up to a minute, once).",
       "A malformed ID, or an article that cannot be added, answers error.",
@@ -483,11 +498,14 @@ export function registerTools(server: McpServer): void {
       const stored = existsSync(paths.fulltextMd);
       if (abstractOnly && !existsSync(paths.md)) { log("read", parsed.requested, "error abstract only: no abstract stored"); return out({ requested: parsed.requested, entry: paths.entry, error: `no abstract stored for ${parsed.requested}${stored ? "; a full text is: read again without abstract_only" : ""}` }); }
       const full = stored && !abstractOnly;
-      const md = readFileSync(full ? paths.fulltextMd : paths.md, "utf8");
+      const md = full ? splitLegacyBlock(readFileSync(paths.fulltextMd, "utf8")).text : readFileSync(paths.md, "utf8");
       const text = full ? "full_text" : "abstract";
+      // A corrected paper: every answer says so in one line; the corrections themselves are section "Corrections".
+      const corrs = parsed.type === "pmid" || parsed.type === "doi" ? readCorrections(paths) : [];
+      const correction = parsed.type === "pmid" || parsed.type === "doi" ? correctionNote(readMeta(paths), corrs) : null;
       // abstract_only: whether more can be had — a full text stored, or never searched for.
       const more = abstractOnly ? (stored ? { fulltext: "stored" } : untried(paths) ? { fulltext: "not tried" } : {}) : {};
-      const base = { requested: parsed.requested, entry: paths.entry, text, ...more, ...(added ? { added: true } : {}) };
+      const base = { requested: parsed.requested, entry: paths.entry, text, ...(correction ? { correction } : {}), ...more, ...(added ? { added: true } : {}) };
       const headings = () => outline(md, text).sections;
       const describe = (r: SearchResult) => `${r.passages.length} passages${r.partial ? " partial" : ""}${r.passages.filter((x) => x.clipped).length ? ` ${r.passages.filter((x) => x.clipped).length} clipped` : ""}${r.missing_terms.length ? ` (missing: ${r.missing_terms.join(", ")})` : ""}`;
       if (section && query) {
@@ -500,6 +518,11 @@ export function registerTools(server: McpServer): void {
         const r = search(md, query, max_hits ?? 5, { scope: found[0] });
         log("read", parsed.requested, `section "${found[0].label}" query "${query}" → ${describe(r)}`);
         return out({ ...base, section: found[0].label, query, ...r });
+      }
+      if (section && !query && /^corrections?$/i.test(section.trim()) && corrs.length) {
+        const all = correctionsText(corrs), cap = max_chars ?? 6000, body = all.slice(0, cap), count = (t: string) => t.split(/\s+/).filter(Boolean).length;
+        log("read", parsed.requested, `section "Corrections" → ${corrs.length} stored, ${count(all)} words${body.length < all.length ? ` truncated to ${count(body)}` : ""}`);
+        return out({ ...base, heading: "Corrections", words: count(all), text: body, returned_words: count(body), truncated: body.length < all.length, files: corrs.map((c) => c.file) });
       }
       if (section) {
         const cap = max_chars ?? 6000;
@@ -540,7 +563,7 @@ export function registerTools(server: McpServer): void {
   // fixer can drop the one source that does not carry the finding.
   server.tool(
     "fh_verify_claim",
-    "Does one source state one finding of a review? claim: the finding as a complete statement (subject, intervention, outcome, number), without citations or the review's framing, and only what this source reports. id: one source the review cites for it — article, drug label (dailymed:…) or trial record (nct:…); downloaded into the library first when it is not there yet. fulltext \"not tried\": a search for the full text first (seconds, up to a minute, once). The server reads the stored text and asks a decision model; nothing enters your context. One claim, one source: a finding backed by three articles is three calls; a summary of several trials is stated by none of them. verdict: supported | not_supported (the full text does not state it — fh_library_read with a query shows what it says; or only the title is stored — reason says so) | unverifiable (only the abstract is stored and does not state it — reason says so; the same until a full text is stored) | error (claim refused: under four words, a fragment, carrying citations; add failed; no model; model failure). basis: full_text | abstract | title. glyphs_unresolved: numbers of the claim that stand next to a symbol the PDF's font lost (−, ±, ≤); such a claim is checked again against the abstract and without the symbol, and is unverifiable when only the symbol is missing. superseded: true when a stored correction replaced the claim's figure. score: the probability that the source states the claim, with every judged verdict; null: no judgement. The same claim on the same stored text answers from disk for 30 days.",
+    "Does one source state one finding of a review? claim: the finding as a complete statement (subject, intervention, outcome, number), without citations or the review's framing, and only what this source reports. id: one source the review cites for it — article, drug label (dailymed:…) or trial record (nct:…); downloaded into the library first when it is not there yet. fulltext \"not tried\": a search for the full text first (seconds, up to a minute, once). The server reads the stored text and asks a decision model; nothing enters your context. One claim, one source: a finding backed by three articles is three calls; a summary of several trials is stated by none of them. verdict: supported | not_supported (the full text does not state it — fh_library_read with a query shows what it says; or only the title is stored — reason says so) | unverifiable (only the abstract is stored and does not state it — reason says so; the same until a full text is stored) | error (claim refused: under four words, a fragment, carrying citations; add failed; no model; model failure). basis: full_text | abstract | title. glyphs_unresolved: numbers of the claim that stand next to a symbol the PDF's font lost (−, ±, ≤); such a claim is checked again against the abstract and without the symbol, and is unverifiable when only the symbol is missing. corrections: how many stored corrections of the source the claim was judged against (the correction counts where it differs from the source's text, so a figure it replaced does not pass). score: the probability that the source states the claim, with every judged verdict; null: no judgement. The same claim on the same stored text answers from disk for 30 days.",
     {
       claim: z.string().describe("One finding as a complete statement (subject, intervention, outcome, number), built from the review's words, without its citations and framing."),
       id: idSchema,
@@ -563,7 +586,7 @@ export function registerTools(server: McpServer): void {
       // The time when the model ran; "cached" in its place when the verdict came from disk (milliseconds).
       const secs = `${((Date.now() - t0) / 1000).toFixed(1).padStart(4, "0")}s`;   // "00.7s", "13.7s": two digits before the dot, one space after the ID
       // An error is no verdict: "error <why>", not "verdict=error" — the model's service down, or a claim refused (2026-11-11).
-      log("verify", r.id, r.error ? `${modelFailure(r.error, cfg) ? "!! " : ""}${secs} ${"error".padEnd(20)} ${r.error} | ${claim}` : `${cached ? "cached" : secs} verdict=${r.verdict.padEnd(12)} basis=${r.basis!.padEnd(9)} score=${r.score === null ? "-    " : r.score.toFixed(3)}${r.windows > 1 ? ` windows=${r.windows}` : ""}${r.superseded ? " superseded" : ""}${r.glyphs_unresolved ? ` glyphs=${r.glyphs_unresolved}` : ""} | ${claim}`);
+      log("verify", r.id, r.error ? `${modelFailure(r.error, cfg) ? "!! " : ""}${secs} ${"error".padEnd(20)} ${r.error} | ${claim}` : `${cached ? "cached" : secs} verdict=${r.verdict.padEnd(12)} basis=${r.basis!.padEnd(9)} score=${r.score === null ? "-    " : r.score.toFixed(3)}${r.windows > 1 ? ` windows=${r.windows}` : ""}${r.corrections ? ` corrections=${r.corrections}` : ""}${r.glyphs_unresolved ? ` glyphs=${r.glyphs_unresolved}` : ""} | ${claim}`);
       return { content: [{ type: "text" as const, text: verdictAnswer(r) }] };
     }
   );
