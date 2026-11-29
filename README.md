@@ -34,6 +34,7 @@ This project is part of the Forever Healthy [Longevity AI Stack](https://forever
 - Local caching of metadata, abstract, and full text
 - Token-saving partial reads: agents read the outline, then pick only the sections they need
 - Full text fetched automatically wherever it can be obtained
+- Full text in any language, including non-Latin scripts (Russian, Chinese, …)
 - Parallel discovery cascade for full text (PMC, Europe PMC, TDM, Unpaywall, OpenAlex, CORE, the DOI's own page for DataCite DOIs, institutional proxy)
 - Support for Elsevier and Wiley TDM
 - Automatic conversion (HTML, XML, PDF) to token-optimized Markdown
