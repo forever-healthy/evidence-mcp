@@ -23,6 +23,8 @@ All functions are token-optimized to minimize context use, return agent-ready co
 
 Released under the MIT license to empower, simplify, and speed up medical literature research for everyone.
 
+This project is part of the Forever Healthy [Longevity AI Stack](https://forever-healthy.org/longevity-ai-stack/).
+
 ## Evidence MCP Tools
 
 ### Self-Building, Local Source Library
