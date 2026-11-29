@@ -322,6 +322,9 @@ class LogHighlighter(Highlighter):
         if msg.startswith("!! "):               # an alert: a service refused the deployment itself
             text.stylize(C_FAIL, base, base + len(msg))
             return
+        if msg.startswith("backoff "):          # a rate limit: a screening key or PubMed slowed down; the word amber, the rest grey
+            text.stylize(C_TIER, base, base + 7); text.stylize(C_MUTE, base + 8, base + len(msg))
+            return
         if m.group("tool") == "evmap":            # evidence map: a screening answer's relevance in colour
             rv = re.match(r"screened(?:\s+(\d+\.\ds))?\s+(direct|indirect|background|off-topic)\b", msg)   # one abstract's answer: its time, its relevance
             if rv:

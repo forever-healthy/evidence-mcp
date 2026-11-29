@@ -1014,7 +1014,7 @@ Citations from OpenAlex. Cached ${searchCacheDays()} days.`,
       if (have && readJob(FH_EVIDENCE_DIR, evid)?.state === "done" && !notBuilt(FH_EVIDENCE_DIR, evid).length) { log("evmap", evid, "exists already"); return answer({ evid, state: "done", sections: have, note: "this EVID's map is built: fh_evmap_get_map" }); }
       // The server's own discovery (src/discovery.ts): it writes the queries, searches, screens and picks per item.
       const job = startJob(FH_EVIDENCE_DIR, evid, async (stage) => {
-        const r = await discoverMap(FH_EVIDENCE_DIR, evid, name, process.env, liveDeps(process.env, (m) => { log("evmap", evid, `discovery ${m}`); stage(m); }));
+        const r = await discoverMap(FH_EVIDENCE_DIR, evid, name, process.env, liveDeps(process.env, (m, part = "discovery") => { log("evmap", evid, `${part} ${m}`); stage(m); }));
         log("evmap", evid, r.ok ? `created ${r.discovery.survey.length + r.discovery.items.length} queries, ${r.included} articles, ${r.discovery.seconds} s` : `${r.failed ? "failed" : "error"} ${r.error}`);   // failed: the settings or a service
         if (!r.ok) return r;
         const p = r.discovery.picks;

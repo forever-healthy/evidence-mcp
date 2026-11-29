@@ -27,7 +27,7 @@ export type DQuery = { label: string; query: string; kind?: string; group?: stri
 export type DiscoveryDeps = {
   ask: (prompt: string, schema: object, name: string) => Promise<unknown>;
   hits: (query: string) => Promise<number | null>;   // PubMed's count for a query; null: the count failed
-  log: (message: string) => void;
+  log: (message: string, part?: string) => void;   // part: the map's part the line belongs to, "discovery" unless named
   configured?: true;   // tests: the deps stand in for a configured model
   pick?: (prompt: string, schema: object, name: string) => Promise<unknown>;   // tests: the ranking model's picks per item
 };
@@ -127,7 +127,7 @@ export type DiscoveryReport = { survey: DQuery[]; items: DQuery[]; iterated: num
 
 // The whole map for a topic's EVID: survey, items, each stage fitted, searched and screened; the
 // ranking runs once, at the end.
-export async function discoverMap(lib: string, evid: string, topic: string, env: NodeJS.ProcessEnv = process.env, deps: DiscoveryDeps = liveDeps(env, (m) => log("evmap", evid, `discovery ${m}`))): Promise<({ ok: true; evid: string; included: number; discovery: DiscoveryReport }) | { ok: false; error: string; failed?: true }> {
+export async function discoverMap(lib: string, evid: string, topic: string, env: NodeJS.ProcessEnv = process.env, deps: DiscoveryDeps = liveDeps(env, (m, part = "discovery") => log("evmap", evid, `${part} ${m}`))): Promise<({ ok: true; evid: string; included: number; discovery: DiscoveryReport }) | { ok: false; error: string; failed?: true }> {
   const t0 = Date.now();
   const dc = rankConfig(env, "DISCOVERY");
   if (!dc.ok && deps.configured !== true) return { ok: false, failed: true, error: `discovery model: ${dc.problem}. Nothing ran. It is set in the server's .env by whoever runs the server.` };
@@ -211,10 +211,10 @@ export async function discoverMap(lib: string, evid: string, topic: string, env:
         }
         keepFailures(w.failures);
       }
-      deps.log(`picking again: ${have + added} aspects`);
+      deps.log(`picking again: ${have + added} aspects`, "ranking");
       const p = await pickItems(lib, evid, env, deps.pick);
       if (!p.ok) return { ok: false, error: `picking per aspect: ${p.error}` };
-      deps.log(`picked ${p.papers} articles for ${p.picked} of ${p.items} aspects (${p.assigned} assignments from the whole map), ${p.calls} calls, ${p.seconds} s`);
+      deps.log(`picked ${p.papers} articles for ${p.picked} of ${p.items} aspects (${p.assigned} assignments from the whole map), ${p.calls} calls, ${p.seconds} s`, "ranking");
       return { ok: true, evid, included, discovery: { survey: [], items: [], iterated: 0, over: 0, titles: 0, picks: { items: p.items, picked: p.picked, papers: p.papers, assigned: p.assigned, calls: p.calls, seconds: p.seconds }, seconds: Math.round((Date.now() - t0) / 1000) } };
     }
   }
@@ -273,14 +273,15 @@ export async function discoverMap(lib: string, evid: string, topic: string, env:
     ...survey.queries.filter((q) => same(surveyAspect(q)?.section, sec.name)).map((q) => ({ query: q.query, kind: sec.name, item: surveyAspect(q)!.aspect!, group: "overall", picks: sec.picks, wide: !sec.list })),
     ...listAspects(items.queries).filter((x) => x.kind === sec.name),
   ]), mt.sections.map((x) => x.name));
+  deps.log("picking the articles per aspect", "ranking");
   const p = await pickItems(lib, evid, env, deps.pick);
   // The picking failed altogether: the map is not done — the build fails, and a call with the same EVID picks again.
-  if (!p.ok) { deps.log(`picking per aspect failed: ${p.error}`); return { ok: false, error: `picking per aspect: ${p.error}` }; }
-  deps.log(`picked ${p.papers} articles for ${p.picked} of ${p.items} aspects (${p.assigned} assignments from the whole map), ${p.calls} calls, ${p.seconds} s${p.fallbacks || p.skipped ? ` — ${p.fallbacks ?? 0} aspects by score, ${p.skipped ?? 0} assignment calls skipped: ${p.problem}` : ""}`);
+  if (!p.ok) { deps.log(`picking per aspect failed: ${p.error}`, "ranking"); return { ok: false, error: `picking per aspect: ${p.error}` }; }
+  deps.log(`picked ${p.papers} articles for ${p.picked} of ${p.items} aspects (${p.assigned} assignments from the whole map), ${p.calls} calls, ${p.seconds} s${p.fallbacks || p.skipped ? ` — ${p.fallbacks ?? 0} aspects by score, ${p.skipped ?? 0} assignment calls skipped: ${p.problem}` : ""}`, "ranking");
   return { ok: true, evid: r2.evid, included: r2.included, discovery: { ...report, picks: { items: p.items, picked: p.picked, papers: p.papers, assigned: p.assigned, calls: p.calls, seconds: p.seconds }, seconds: Math.round((Date.now() - t0) / 1000) } };
 }
 
-export function liveDeps(env: NodeJS.ProcessEnv = process.env, log: (m: string) => void = () => {}): DiscoveryDeps {
+export function liveDeps(env: NodeJS.ProcessEnv = process.env, log: (m: string, part?: string) => void = () => {}): DiscoveryDeps {
   const rc = rankConfig(env, "DISCOVERY");
   return {
     ask: async (prompt, schema, name) => { if (!rc.ok) throw new Error(`discovery model: ${rc.problem}`); return askJson(rc.config, rc.model, prompt, schema, name); },

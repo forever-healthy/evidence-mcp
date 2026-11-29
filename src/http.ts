@@ -2,6 +2,7 @@ import { fetch as undiciFetch } from "undici";
 import { timeoutOr } from "./race.js";
 import { contactEmail } from "./contact.js";
 import { proxyAgent } from "./fetchproxy.js";
+import { log } from "./log.js";
 // One fetch helper for every tier: timeout, one retry on network errors,
 // timeouts, 429 and 5xx; any other HTTP status is final. Returns the body as
 // text. Errors carry the tier-neutral reason ("HTTP 403", "timeout", …).
@@ -74,28 +75,51 @@ export async function fetchBytes(url: string, headers: Record<string, string> = 
 // NCBI's E-utilities allow 10 requests a second with an API key, 3 without, per key or IP — for the
 // whole server, whatever runs at once (the evidence map's searches, library adds, batch fetches).
 // Every E-utilities request takes the next free slot: starts at least 1/9 s apart (1/2.5 s without
-// a key), a little under the limit (live 2026-11-21: 10 searches at once, one refused). Other server
-// processes on the same key (the live hosts run several) are not seen: a refusal (HTTP 429) doubles
-// this process's spacing, up to 2 s, and each answer eases it back — processes sharing a key settle
-// below the limit together — and the request waits (growing, with jitter, or NCBI's Retry-After)
-// and tries again, about 30 s in all before it fails.
+// a key), a little under the limit (live 2026-11-21: 10 searches at once, one refused). A server
+// that is not refused is never slower than that.
+// Other server processes on the same key (the live hosts run several, #93) are not seen; NCBI's
+// refusal (HTTP 429) is the only sign of them:
+//  - the refused request waits a second and goes out again. NCBI counts per second: it states
+//    "Retry-After: 2" with every refusal, but answers again after 0.9–1.3 s (measured 2026-11-29),
+//    so a stated time counts only above 2 s. A request refused again waits 1, 2, 2, 4 s;
+//  - this process's requests a second are cut to 0.7 of what they were, once for all requests
+//    refused together (those that went out before the cut), and rise again by 1 a second every
+//    4 s. Cut by a share, raised by a fixed step: processes sharing a key come
+//    to equal shares of it, whichever was refused first;
+//  - each cut is a line of the log ("backoff pubmed: …").
 export const isNcbi = (url: string): boolean => { try { return new URL(url).hostname === "eutils.ncbi.nlm.nih.gov"; } catch { return false; } };
-let ncbiNext = 0, ncbiSlow = 1;
-const ncbiBase = (env: NodeJS.ProcessEnv) => (env.FH_NCBI_API_KEY?.trim() ? 1000 / 9 : 400);
-export async function ncbiTurn(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const gap = Math.min(2000, ncbiBase(env) * ncbiSlow);
+export const NCBI_CUT = 0.7, NCBI_RISE_PER_S = 0.25, NCBI_LEAST = 0.5;
+let ncbiNext = 0, ncbiRate = 0, ncbiSince = 0, ncbiEpoch = 0;   // rate 0: the full rate
+let ncbiNote: (line: string) => void = (line) => log("pubmed", null, line);
+const ncbiFull = (env: NodeJS.ProcessEnv) => (env.FH_NCBI_API_KEY?.trim() ? 9 : 2.5);
+// The requests a second now: what the last cut left, risen since.
+const ncbiNow = (env: NodeJS.ProcessEnv, t: number): number => {
+  const full = ncbiFull(env);
+  if (!ncbiRate) return full;
+  const r = ncbiRate + ((t - ncbiSince) / 1000) * NCBI_RISE_PER_S;
+  if (r >= full) { ncbiRate = 0; return full; }
+  return r;
+};
+// Waits for the request's slot; returns what ncbiRefused needs to tell requests refused together.
+export async function ncbiTurn(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const now = Date.now(), at = Math.max(now, ncbiNext);
-  ncbiNext = at + gap;
+  ncbiNext = at + 1000 / ncbiNow(env, at);
   if (at > now) await new Promise((r) => setTimeout(r, at - now));
+  return ncbiEpoch;
 }
-export const ncbiRefused = (): void => { ncbiSlow = Math.min(32, ncbiSlow * 2); };
-export const ncbiAnswered = (): void => { ncbiSlow = Math.max(1, ncbiSlow * 0.9); };
-export const ncbiSpacing = (env: NodeJS.ProcessEnv = process.env): number => Math.min(2000, ncbiBase(env) * ncbiSlow);   // tests
-export const ncbiReset = (): void => { ncbiNext = 0; ncbiSlow = 1; };   // tests
-// The wait before try n+1 after a refusal: NCBI's Retry-After if it gives one, else 1.5 s, 3 s, 6 s, … (at most 10 s), with jitter.
+export const ncbiRefused = (epoch = ncbiEpoch, env: NodeJS.ProcessEnv = process.env, t = Date.now()): void => {
+  if (epoch !== ncbiEpoch) return;   // went out before the last cut: refused together with the request that caused it
+  const before = ncbiNow(env, t);
+  ncbiRate = Math.max(NCBI_LEAST, before * NCBI_CUT); ncbiSince = t; ncbiEpoch++;
+  const f = (n: number) => String(Math.round(n * 10) / 10);
+  ncbiNote(`backoff pubmed: rate limit, ${f(ncbiRate)} requests a second (were ${f(before)})`);
+};
+export const ncbiSpacing = (env: NodeJS.ProcessEnv = process.env, t = Date.now()): number => 1000 / ncbiNow(env, t);   // tests
+export const ncbiReset = (note?: (line: string) => void): void => { ncbiNext = 0; ncbiRate = 0; ncbiSince = 0; ncbiEpoch = 0; if (note) ncbiNote = note; };   // tests
+// The wait before try n+1 after a refusal: 1, 1, 2, 2, 4 s with a little jitter; NCBI's Retry-After where it is above its usual 2 s.
 export const ncbiWait = (attempt: number, retryAfter: string | null): number => {
   const s = Number(retryAfter);
-  return Number.isFinite(s) && s > 0 ? Math.min(30_000, s * 1000) : Math.min(10_000, 1500 * 2 ** attempt) * (0.75 + Math.random() / 2);
+  return Number.isFinite(s) && s > 2 ? Math.min(30_000, s * 1000) : ([1000, 1000, 2000, 2000][attempt] ?? 4000) * (1 + Math.random() * 0.2);
 };
 
 export async function fetchText(url: string, headers: Record<string, string> = {}): Promise<string> {
@@ -104,10 +128,10 @@ export async function fetchText(url: string, headers: Record<string, string> = {
   for (let attempt = 0; attempt < (ncbi ? 6 : 2); attempt++) {
     let retryAfter: string | null = null;
     try {
-      if (ncbi) await ncbiTurn();
+      const epoch = ncbi ? await ncbiTurn() : 0;
       const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS), redirect: "follow" });
-      if (res.ok) { if (ncbi) ncbiAnswered(); return await res.text(); }
-      if (ncbi && res.status === 429) { ncbiRefused(); retryAfter = res.headers.get("retry-after"); }
+      if (res.ok) return await res.text();
+      if (ncbi && res.status === 429) { ncbiRefused(epoch); retryAfter = res.headers.get("retry-after"); }
       last = res.status < 500 ? httpReason(res.status, await res.text().catch(() => "")) : `HTTP ${res.status}`;
       if (res.status !== 429 && res.status < 500) break;
     } catch (e) {

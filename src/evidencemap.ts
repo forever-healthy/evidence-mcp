@@ -10,7 +10,7 @@ import { dirname } from "node:path";
 import { fetchText } from "./http.js";
 import { existsSync, readFileSync } from "node:fs";
 import { entryPaths } from "./layout.js";
-import { askFor, type Ask, cacheKey, SCREEN_PROVIDERS, type ScreenProvider, FIELDS, score, screenAll, screenConfig, screenLine, screenParallel, type Screened, type ScreenResult, scoreTitleOnly, where } from "./screen.js";
+import { type Ask, cacheKey, SCREEN_PROVIDERS, type ScreenProvider, FIELDS, score, screenAll, screenConfig, screenLine, screenParallel, type Screened, type ScreenResult, scoreTitleOnly, where } from "./screen.js";
 import { log } from "./log.js";
 import { poolKeys, sharedPool } from "./keypool.js";
 import { activePrompt } from "./prompts.js";
@@ -102,7 +102,6 @@ export const live = (lib: string): Deps => ({
     const c = screenConfig();
     if (!c.ok) return { ok: false, reason: c.reason };
     const keys = poolKeys();
-    if (!keys.length) return { ok: true, ask: askFor(c), model: c.model, where: where(c) };
     const pool = sharedPool(c, keys, (line) => log("evmap", null, line));
     return { ok: true, ask: pool.ask, model: c.model, where: where(c), keys: pool.counts };
   })(),
@@ -283,7 +282,8 @@ export async function doResearch(lib: string, evid: string, queries: string[], s
   const t = Date.now();
   const model = screener.model;
   const text = (pmid: string) => { const a = deps.paper(pmid); return a && `${a}\n\nPublication types: ${papers.get(pmid)!.types ?? "none listed"}`; };
-  const note = (r: ScreenResult, ms: number) => deps.log(`pmid:${r.pmid}`, screenLine(r, ms, model));
+  let waitedMost = 0;   // the longest wait of a call for a free key, per screening (progress.end reads and clears it)
+  const note = (r: ScreenResult, ms: number, waited = 0) => { waitedMost = Math.max(waitedMost, waited); deps.log(`pmid:${r.pmid}`, screenLine(r, ms, model)); };
   // Progress in the log under the EVID: a line before, one every 5 s, one at the end.
   const progress = (what: string, total: number) => {
     let n = 0, fresh = 0, cached = 0, failed = 0, refused = 0, last = Date.now(); const t0 = last;
@@ -294,7 +294,7 @@ export async function doResearch(lib: string, evid: string, queries: string[], s
         n++; if (r.refused) refused++; else if (r.error) failed++; else if (r.cached) cached++; else fresh++;
         if (n < total && Date.now() - last >= 5000) { last = Date.now(); deps.log(o.evid, `screening ${n}/${total}, ${counts()}`); }
       },
-      end: () => deps.log(o.evid, `screened ${((Date.now() - t0) / 1000).toFixed(1).padStart(4, "0")}s ${total} ${what}, ${counts()}`),
+      end: () => { deps.log(o.evid, `screened ${((Date.now() - t0) / 1000).toFixed(1).padStart(4, "0")}s ${total} ${what}, ${counts()}${waitedMost >= 1000 ? `, a call waited up to ${Math.round(waitedMost / 1000)} s for a free key` : ""}`); waitedMost = 0; },
     };
   };
   // An off-topic for an article without an abstract is the title's word alone: not taken (scoreTitleOnly).

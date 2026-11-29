@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { num, str } from "./env.js";
 import { writeAtomic } from "./entry.js";
+import type { Headers } from "./throttle.js";
 
 // Abstract screening for the evidence map (stuff/evmap/architecture.md → What the screening extracts). A small model reads one abstract with the caller's screening
 // prompt and answers fixed fields (structured output); the score is computed from
@@ -96,7 +97,8 @@ export const fill = (prompt: string, topic: string, paper: string): string => pr
 // The schema is part of the key: a changed field definition screens again.
 export const cacheKey = (model: string, prompt: string, topic: string): string => createHash("sha256").update(JSON.stringify([model, fill(prompt, topic, ""), SCHEMA])).digest("hex").slice(0, 16);
 
-export type Ask = (text: string) => Promise<Screened>;
+// timing: filled with the seconds the model took for its answer, without the wait for a free key (src/keypool.ts).
+export type Ask = (text: string, timing?: { ms?: number }) => Promise<Screened>;
 
 // A failed screening call, said so the calling model knows what happened and whether
 // trying again can help: the provider's own message, then what to check.
@@ -104,7 +106,7 @@ export type Ask = (text: string) => Promise<Screened>;
 export const SCREEN_TIMEOUT_MS = 60_000;
 
 export class ScreenError extends Error {
-  constructor(message: string, readonly status?: number) { super(message); }
+  constructor(message: string, readonly status?: number, readonly headers?: Headers) { super(message); }
 }
 // The model declined to screen the abstract (safety filter): final for this abstract and
 // prompt, so cached like an answer, logged as refused, not offered for a retry.
@@ -119,7 +121,7 @@ export function hint(status: number | undefined, message: string, v: Vars = PLAI
   if (status === 401 || status === 403 || /api key|api_key|x-api-key|unauthori[sz]ed|permission/i.test(message)) return `the API key is missing, wrong or has no access to the model — ${v.key} in the server's .env`;
   if (status === 404 || /model.*(not found|does not exist)|not_found/i.test(message)) return `the model or the endpoint does not exist — ${v.model}, ${v.url} in the server's .env`;
   if (/quota|spend|billing|credit balance|insufficient/i.test(message)) return `the provider account's quota or spending limit is used up — raise it in the provider's console, or use another key (${v.key})`;
-  if (status === 429) return "rate limit still hit after retries — lower FH_EVMAP_SCREENING_PARALLEL or try again later";
+  if (status === 429) return "rate limit still hit after pausing and slowing down — try again later, or lower FH_EVMAP_SCREENING_PARALLEL";
   if (status === 400) return `the provider refused the request; the model may not support structured output (a JSON schema) — ${v.model}`;
   if (status && status >= 500) return "the provider's service is failing — try again later";
   if (/timed? ?out|timeout/i.test(message)) return `no answer in time — the provider is slow or overloaded: try again later, or another model (${v.model})`;
@@ -144,28 +146,29 @@ export const describe = (e: unknown, where: string, v: Vars = PLAIN): string => 
 
 export const where = (c: Extract<ScreenConfig, { ok: true }>): string => `${c.provider} ${c.model} at ${c.url}`;
 
-// The provider's call, its errors described with where they came from.
-export function askFor(c: Extract<ScreenConfig, { ok: true }>): Ask {
-  const ask = rawAsk(c);
-  return async (text) => { try { return await ask(text); } catch (e) { throw e instanceof Refusal ? e : new Error(describe(e, where(c), c.vars)); } };
-}
-// The provider's call with its errors as they come (the key pool reads them, src/keypool.ts).
-// seen: the answer's headers — Anthropic states the key's rate limits there.
-export type Headers = { get(name: string): string | null };
+// The provider's call with its errors as they come; the key pool (src/keypool.ts) reads them,
+// keeps each key's rate limit and describes what fails. A rate-limit refusal (429) is not retried here.
+// seen: the answer's headers — providers state the key's rate limits there.
+export type { Headers };
 export function rawAsk(c: Extract<ScreenConfig, { ok: true }>, seen?: (h: Headers) => void): Ask {
-  return c.api === "anthropic" ? anthropicAsk(c.key, c.model, c.url, seen) : openaiAsk(c.url, c.key, c.model, fetch, (SCREEN_PROVIDERS[c.provider] as { body?: Record<string, unknown> }).body);
+  return c.api === "anthropic" ? anthropicAsk(c.key, c.model, c.url, seen) : openaiAsk(c.url, c.key, c.model, fetch, (SCREEN_PROVIDERS[c.provider] as { body?: Record<string, unknown> }).body, seen);
 }
 export const statusOf = (e: unknown): number | undefined => e instanceof ScreenError ? e.status : e instanceof Anthropic.APIError ? e.status : undefined;
+export const headersOf = (e: unknown): Headers | undefined => e instanceof ScreenError ? e.headers : e instanceof Anthropic.APIError ? (e.headers as Headers | undefined) : undefined;
 
 export function anthropicAsk(apiKey: string, model: string, baseURL?: string, seen?: (h: Headers) => void): Ask {
-  const client = new Anthropic({ apiKey, baseURL, maxRetries: 6, timeout: SCREEN_TIMEOUT_MS });   // 429 and 5xx: the SDK waits and retries
+  // No retries by the SDK: a rate-limit refusal is the key's affair (src/throttle.ts); a failing
+  // service or connection is tried once more here.
+  const client = new Anthropic({ apiKey, baseURL, maxRetries: 0, timeout: SCREEN_TIMEOUT_MS });
+  const again = (e: unknown) => e instanceof Anthropic.APIConnectionError || (e instanceof Anthropic.APIError && (e.status ?? 0) >= 500);
   return async (text) => {
-    const { data: r, response } = await client.messages.create({
+    const call = () => client.messages.create({
       model,
       max_tokens: 2048,
       output_config: { effort: "low", format: { type: "json_schema", schema: SCHEMA } },
       messages: [{ role: "user", content: text }],
     } as Anthropic.MessageCreateParamsNonStreaming).withResponse();
+    const { data: r, response } = await call().catch(async (e) => { if (!again(e)) throw e; await new Promise((ok) => setTimeout(ok, 1000)); return call(); });
     seen?.(response.headers);
     if (r.stop_reason === "refusal") throw new Refusal();
     if (r.stop_reason === "max_tokens") throw new Error("max_tokens: the answer was cut off");
@@ -176,11 +179,12 @@ export function anthropicAsk(apiKey: string, model: string, baseURL?: string, se
 }
 
 // The OpenAI chat completions API, which OpenAI and most model servers speak:
-// response_format json_schema (strict) for the fields; 429 and 5xx wait and retry.
+// response_format json_schema (strict) for the fields; 5xx waits and retries, a rate-limit refusal
+// (429) is the key's affair (src/throttle.ts) and comes back at once with its headers.
 // extra: fields a provider needs in the request besides the standard ones (OpenRouter: reasoning off).
 // A model that will not run without reasoning ("Reasoning is mandatory", OpenRouter) gets the least
 // there is (effort minimal), for this and every later call.
-export function openaiAsk(baseUrl: string, apiKey: string, model: string, fetchImpl: typeof fetch = fetch, extra: Record<string, unknown> = {}): Ask {
+export function openaiAsk(baseUrl: string, apiKey: string, model: string, fetchImpl: typeof fetch = fetch, extra: Record<string, unknown> = {}, seen?: (h: Headers) => void): Ask {
   let fields = extra;
   return async (text) => {
     for (let attempt = 0; ; attempt++) {
@@ -192,12 +196,13 @@ export function openaiAsk(baseUrl: string, apiKey: string, model: string, fetchI
         body: JSON.stringify({ ...sent, model, messages: [{ role: "user", content: text }], response_format: { type: "json_schema", json_schema: { name: "screening", strict: true, schema: SCHEMA } } }),
         signal: AbortSignal.timeout(SCREEN_TIMEOUT_MS),
       }); } catch (e) { throw new ScreenError(`cannot connect: ${e instanceof Error ? (e.cause instanceof Error ? e.cause.message : e.message) : String(e)}`); }
-      if ((r.status === 429 || r.status >= 500) && attempt < 6) { await new Promise((ok) => setTimeout(ok, Math.min(30_000, 1000 * 2 ** attempt))); continue; }
+      if (r.status >= 500 && attempt < 2) { await new Promise((ok) => setTimeout(ok, Math.min(30_000, 1000 * 2 ** attempt))); continue; }
       if (!r.ok) {
         const why = (await r.text()).replace(/\s+/g, " ").slice(0, 2000);
         if (r.status === 400 && sent.reasoning && /reasoning is mandatory/i.test(why) && (sent.reasoning as { effort?: string }).effort !== "minimal") { fields = { ...sent, reasoning: { effort: "minimal" } }; attempt--; continue; }
-        throw new ScreenError(`HTTP ${r.status} ${why}`, r.status);
+        throw new ScreenError(`HTTP ${r.status} ${why}`, r.status, r.headers);
       }
+      seen?.(r.headers);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const body: any = await r.json();
       const choice = body?.choices?.[0];
@@ -224,7 +229,7 @@ export type ScreenResult = { pmid: string; screened?: Screened; error?: string; 
 // Screens the papers, at most `parallel` at once; paper(pmid) gives the text for {{article}}.
 // note(result, ms): called after every model call (not for cached answers) — one log line each.
 // done(result): called for every paper as its answer is there, a cached one too (progress).
-export async function screenAll(lib: string, pmids: string[], prompt: string, topic: string, paper: (pmid: string) => string | null, ask: Ask, model: string, parallel: number, note: (r: ScreenResult, ms: number) => void = () => {}, done: (r: ScreenResult) => void = () => {}): Promise<ScreenResult[]> {
+export async function screenAll(lib: string, pmids: string[], prompt: string, topic: string, paper: (pmid: string) => string | null, ask: Ask, model: string, parallel: number, note: (r: ScreenResult, ms: number, waited?: number) => void = () => {}, done: (r: ScreenResult) => void = () => {}): Promise<ScreenResult[]> {
   const dir = join(lib, "screen", cacheKey(model, prompt, topic));
   const out: ScreenResult[] = new Array(pmids.length);
   let next = 0;
@@ -241,16 +246,18 @@ export async function screenAll(lib: string, pmids: string[], prompt: string, to
       }
       const text = paper(pmid);
       if (!text) { out[i] = { pmid, error: "no abstract", cached: false }; note(out[i], 0); done(out[i]); continue; }
-      const t = Date.now();
+      const t = Date.now(), timing: { ms?: number } = {};
       try {
-        const s = await ask(fill(prompt, topic, text));
+        const s = await ask(fill(prompt, topic, text), timing);
         mkdirSync(dirname(file), { recursive: true }); writeAtomic(file, JSON.stringify(s) + "\n");
         out[i] = { pmid, screened: s, cached: false };
       } catch (e) {
         if (e instanceof Refusal) { mkdirSync(dirname(file), { recursive: true }); writeAtomic(file, '{"refused":true}\n'); out[i] = { pmid, refused: true, cached: false }; }
         else out[i] = { pmid, error: e instanceof Error ? e.message : String(e), cached: false };
       }
-      note(out[i], Date.now() - t); done(out[i]);
+      // the model's time, and beside it how long the call waited for a free key; a failed call: all of it as one
+      const all = Date.now() - t;
+      note(out[i], timing.ms ?? all, timing.ms === undefined ? 0 : all - timing.ms); done(out[i]);
     }
   };
   await Promise.all(Array.from({ length: Math.min(parallel, pmids.length) }, worker));
@@ -285,7 +292,7 @@ export function scoreTitleOnly(types: string | null, queries: number, citesPerYe
 
 // The log line for one screening call: the answer's fields in a row, or the failure.
 export function screenLine(r: ScreenResult, ms: number, model: string): string {
-  // the step, then its time, as the other tools log it ("screened 01.3s direct · …")
+  // the step, then its time (the model's, without the wait for a free key), as the other tools log it ("screened 01.3s direct · …")
   const secs = `${(ms / 1000).toFixed(1).padStart(4, "0")}s`;
   if (r.refused) return `refused ${secs} · ${model}`;
   if (!r.screened) return `screen failed ${secs} · ${model} · ${r.error}`;
