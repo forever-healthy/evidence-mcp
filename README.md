@@ -42,6 +42,7 @@ This project is part of the Forever Healthy [Longevity AI Stack](https://forever
 
 - Fast verification of claims against library sources using decider models
 - Automatic choice of abstract or full text, depending on availability
+- Cross-language verification: an English claim can be verified against papers in other languages and non-Latin scripts (Russian, Chinese, …)
 - Local caching for repeat queries: a cached verdict in under 1 ms vs. ~1 s from the model
 - Support for Perplexity, Google, OpenAI, and Liquid AI decision models
 
