@@ -4,6 +4,7 @@
 
 * **Corrections of a paper**: the text of a paper's correction notice (erratum) is now fetched and stored with the paper. Every `fh_library_read` answer for a corrected paper says so in one line, section `Corrections` returns the correction, and `fh_verify_claim` judges a claim against the paper as corrected: a figure the correction replaced no longer passes, the corrected one does. The `superseded` mark is gone; the answer names `corrections` instead.
 * **Full text in other scripts**: a paper written in Russian, Chinese or another non-Latin script is no longer refused as a wrong document.
+* **Cross-language claim verification**: `fh_verify_claim` can verify an English claim against papers in other languages and non-Latin scripts (Russian, Chinese, …).
 * **Unwritable library folder**: when the library folder cannot be written, the server now starts with `fh_info` as its only tool, which names the folder and the reason, instead of failing on the first download.
 
 ### v1.1.12 — 2026-11-27
