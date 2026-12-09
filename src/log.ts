@@ -18,8 +18,31 @@ import { FH_EVIDENCE_DIR } from "./layout.js";
 export const HOST = hostname();
 // Who made the call, in every log line: FH_CLIENT_NAME (a project's name, when several projects share a
 // library on one machine), else the host name. Read at the first line, after the .env is loaded.
+// With FH_CLIENT_HARNESS=true the harness's own name follows it (name.harness: "ai4l.claude"), as the
+// MCP client states it when it connects: several harnesses run in one project folder read one .env and
+// one FH_CLIENT_NAME, and are told apart by it. A harness that states no name: the plain name.
 let client: string | undefined;
-export const clientName = (env: NodeJS.ProcessEnv = process.env): string => (env.FH_CLIENT_NAME ?? "").trim().replace(/\s+/g, "-") || HOST;
+let harness = "";
+export const harnessOn = (env: NodeJS.ProcessEnv = process.env): boolean => /^(1|true|yes|on)$/i.test((env.FH_CLIENT_HARNESS ?? "").trim());
+// Its first word only: "claude-code" → claude, "codex-mcp-client" → codex, "Gemini CLI" → gemini.
+// Three are known under another name than the one they state (Michael, 2026-12-01). Grok's CLI states
+// "Cursor"; the Cursor editor would state the same and be written as grok too.
+const HARNESS_NAMES: Record<string, string> = { antigravity: "agy", tbh: "muse", cursor: "grok" };
+export const harnessWord = (name: string | null | undefined): string => {
+  const word = (name ?? "").toLowerCase().replace(/[^a-z0-9_]+/g, "-").replace(/^-+|-+$/g, "").split("-")[0];
+  return HARNESS_NAMES[word] ?? word;
+};
+export const clientName = (env: NodeJS.ProcessEnv = process.env, h = harness): string => {
+  const name = (env.FH_CLIENT_NAME ?? "").trim().replace(/\s+/g, "-") || HOST;
+  return harnessOn(env) && h ? `${name}.${h}` : name;
+};
+// The MCP client introduced itself (name and version). With the setting on, every line from here carries
+// its name, and one line says who connected: the only place the process id is written.
+export function connected(name: string | null | undefined, version: string | null | undefined, env: NodeJS.ProcessEnv = process.env): void {
+  if (!harnessOn(env)) return;
+  harness = harnessWord(name); client = undefined;
+  log("startup", null, `client ${[name?.trim() || "unnamed", version?.trim()].filter(Boolean).join(" ")} pid ${process.pid}`);
+}
 export const LOG_DIR = join(FH_EVIDENCE_DIR, "logs");
 export const LOG_FILE = join(LOG_DIR, "evidence.log");
 

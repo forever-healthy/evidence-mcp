@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { z } from "zod";
-import { applyFulltext, copyEntry, daysSince, emptyStatus, entryExists, fulltextNeverTried, readAbstractText, readHeadLine, readMeta, readStatus, recordAttempts, refreshRecord, statusFromMeta, today, writeEntry, writeMeta, readCorrections, correctionsText, correctionNote, splitLegacyBlock, type Meta, type Status } from "./entry.js";
+import { applyFulltext, citability, copyEntry, daysSince, emptyStatus, entryExists, fulltextNeverTried, readAbstractText, readHeadLine, readMeta, readStatus, recordAttempts, refreshRecord, statusFromMeta, today, writeEntry, writeMeta, readCorrections, correctionsText, correctionNote, splitLegacyBlock, type Meta, type Status } from "./entry.js";
 import { settings } from "./config.js";
 import { attemptLabel, fulltextCascade } from "./cascade.js";
 import type { EntryPaths } from "./layout.js";
@@ -23,6 +23,7 @@ import { fetchCrossref, fetchCsl, openAlexAbstract, parseCrossref, parseCsl, pmi
 import { readDoiLink, renderAbstractMd, writeDoiEntry, writeLabelEntry, writeStudyEntry } from "./entry.js";
 import { fetchAnswer, libraryFetch, libraryIdForUrl, logId } from "./urlfetch.js";
 import { verifyCached } from "./verify/cache.js";
+import { ABSTRACT_ONLY, ABSTRACT_STORED } from "./verify/verify.js";
 import { bump, currentStats } from "./stats.js";
 import { compact, lean, leanJson, readAnswer, searchAnswer, statusAnswer, verdictAnswer } from "./json.js";
 import { MAX_RESULTS as MAX_TRIALS, searchCacheDays, searchTrials } from "./trials.js";
@@ -34,7 +35,7 @@ import { recordSummary, resultsText } from "./trialrecord.js";
 import { fetchArticles, MAX_PMIDS } from "./pubmedbatch.js";
 import { freshMissing, missingNote, rememberMissing } from "./missing.js";
 import { getAspects, mapCounts, NO_ASPECT, NOT_BUILT, notBuilt } from "./items.js";
-import { extractCharacteristics } from "./characteristics.js";
+import { characteristicsAsk, extractCharacteristics } from "./characteristics.js";
 import { mapTables } from "./tables.js";
 import { jobAnswer, jobRunning, readJob, startJob, waitSecs } from "./mapjob.js";
 import { getGaps, reportGap } from "./gaps.js";
@@ -81,7 +82,7 @@ export const INSTRUCTIONS = `evidence-mcp keeps a local library of scientific ar
 
 IDs — "type:value", one per call (fh_pubmed_fetch_articles: up to 200 PMIDs)
 - pmid:30955454 — an article; bare digits count as a PMID.
-- doi:10.… — an article; a DOI PubMed indexes is stored under its PMID, any other comes from Crossref.
+- doi:10.… — an article; a DOI PubMed indexes is its PMID's paper (pmid in the status), any other comes from Crossref.
 - dailymed:<set ID> — an FDA label, current version; the set ID from fh_dailymed_search_labels or the label URL's "setid=".
 - nct:05173896 — a ClinicalTrials.gov record, current version; NCT05173896 is accepted.
 A URL is no ID: send the ID of a PubMed, doi.org, ClinicalTrials.gov or DailyMed URL; any other page: fh_fetch_url.
@@ -96,13 +97,12 @@ ${dataciteInfo() ? `- DataCite — DOIs for work you publish (reviews, reports, 
 Rules
 - fh_library_read and fh_verify_claim store a missing record themselves (added: true); no fh_library_add first.
 - Many articles to look over: fh_library_read with abstract_only: true for each, then without it only where the full text is needed.
-- level: "full_text", "abstract" or "title". fulltext "not tried": stored from PubMed alone; the next read without abstract_only, verify or add searches for the full text.
-- citable false: retracted, or nothing to read; comment says which, corrections lists the notices.
-- A corrected paper (erratum): every fh_library_read answer carries correction, one line; fh_library_read with section "Corrections" gives the stored correction texts. fh_verify_claim judges against the paper as corrected.
+- level: "full_text", "abstract" or "title". fulltext "not tried": stored from PubMed alone; the next read without abstract_only, verify or add searches for the full text. "not found": searched for, no source had it.
+- citable false: retracted, or nothing to read; comment says which, corrections lists the notices. Every fh_library_read answer of a retracted paper carries retraction, one line; of one under an expression of concern, concern; of one with a newer version, newer_version.
+- A corrected paper (erratum): every fh_library_read answer carries correction, one line; section "Corrections" gives the correction texts when they could be stored. fh_verify_claim judges against the paper as corrected.
 - "pmid not found" and the like: no service knows the ID; remembered for a day. "invalid id": the ID is malformed.
 - fh_library_add, fh_library_read and fh_verify_claim may run in parallel; calls on the same missing record share one add.
-- Answers leave out null fields and empty lists and echo nothing you sent.
-- Every action is one line in <library>/logs/evidence.log.`;
+- Answers leave out null fields and empty lists and echo nothing you sent.`;
 
 const idSchema = z.string().describe('ID as "type:value": an article "pmid:30955454" (bare digits count as pmid) or "doi:10.5812/asjsm.110753" (an article PubMed does not index; a DOI PubMed indexes is taken as its PMID), a drug label "dailymed:<set ID>" (the set ID from fh_dailymed_search_labels, or the "setid=" value of its DailyMed URL), or a trial record "nct:05173896" (the eight digits; nct:NCT05173896 and a bare NCT05173896 are accepted).');
 
@@ -178,6 +178,19 @@ export const TOOL_ANNOTATIONS: Record<string, ReturnType<typeof note>> = {
   fh_datacite_hide_doi: note(false, true),                   // out of the search, not deleted; publish brings it back
   fh_datacite_delete_doi: note(false, true, true, true),
 };
+
+// fh_info's answer goes into the calling model's context, and so to its provider: the machine's name, the
+// stages' hosts and ports, and the decider's address stay out of it. Each stage is named by its kind and number ("playwright 2"); the log
+// line of the same call keeps the addresses for the operator.
+function withoutAddresses(info: ReturnType<typeof libraryInfo>): Record<string, unknown> {
+  const seen: Record<string, number> = {};
+  const hide = (text: string | null | undefined, s: { host: string; port: number }, name: string) => text ? text.split(`${s.host}:${s.port}`).join(name).split(s.host).join(name) : text;
+  const stages = info.stages.map((s) => { const kind = s.name.split(" ")[0], name = `${kind} ${(seen[kind] = (seen[kind] ?? 0) + 1)}`; return { name, ...(s.up !== undefined ? { up: s.up } : {}), ...(s.ms !== undefined ? { ms: s.ms } : {}), ...(s.error ? { error: hide(s.error, s, name) } : {}) }; });
+  const d = info.download;
+  const { base_url: _b, ...verify } = info.verify ?? { base_url: "" };
+  const { host: _h, ...rest } = info;   // the machine's own name, also in every log line
+  return { ...rest, download: { fetch: d.fetch, fetch_proxy: !!d.fetch_proxy, playwright: { version: d.playwright.version, servers: d.playwright.servers.length }, chrome: d.chrome.length, unlocker: d.unlocker }, verify: info.verify ? verify : null, stages };
+}
 
 export function registerTools(server: McpServer): void {
   // Every tool's arguments are a closed set: an argument the tool does not have is refused by name, not dropped
@@ -434,18 +447,20 @@ export function registerTools(server: McpServer): void {
   // fh_library_status(id) — read-only: presence and level.
   server.tool(
     "fh_library_status",
-    "Read-only status of the library entry for one ID — an article, a drug label or a trial record: the same status JSON as fh_library_add, or level \"missing\" when there is no entry. Never fetches: to read a document, or to get a missing one, use fh_library_read. A malformed ID answers the same JSON with error (\"invalid id\", for a URL with what to use instead). Fields: pmid, pmcid, setid, nctid, publications, year, publication_types, retracted, corrections ({type, pmid, source}), citable, comment, has_abstract, level (full_text | abstract | title), fulltext (\"not tried\": no source tried yet; \"stored\": the full text exists, an abstract_only read did not use it), version, retrieved_by, glyphs_unresolved (symbols the PDF font lost), error.",
+    "Read-only status of the library entry for one ID — an article, a drug label or a trial record: the same status JSON as fh_library_add, or level \"missing\" when there is no entry. Never fetches: to read a document, or to get a missing one, use fh_library_read. A malformed ID answers the same JSON with error (\"invalid id\", for a URL with what to use instead). Fields: pmid, pmcid, setid, nctid, publications, year, publication_types, retracted, corrections ({type, pmid, source}), citable, comment, has_abstract, level (full_text | abstract | title), fulltext (\"not tried\": no source tried yet; \"not found\": tried, none had it; \"stored\": the full text exists, an abstract_only read did not use it), version, retrieved_by, glyphs_unresolved (symbols the PDF font lost), error.",
     { id: idSchema },
     async ({ id }) => {
       const parsed = parseId(id);
       const status = emptyStatus(parsed.requested, parsed.type, parsed.id, FH_EVIDENCE_DIR);
-      if (parsed.error) { log("status", parsed.requested, `error ${parsed.error}`); return json({ ...status, error: parsed.error }); }
+      // No entry, or no ID: nothing was checked, so no retracted or citable that could read as a verdict.
+      const unchecked = (o: Status) => { const { retracted: _r, citable: _c, ...rest } = o; return json(rest as Status); };
+      if (parsed.error) { log("status", parsed.requested, `error ${parsed.error}`); return unchecked({ ...status, error: parsed.error }); }
 
       const paths = entryPaths(FH_EVIDENCE_DIR, parsed.type!, parsed.id!);
       if (entryExists(paths)) { const s = readStatus(paths, status); log("status", parsed.requested, `level=${s.level}`); return json(s); }
       const miss = freshMissing(paths, settings().retry_after_days);
       log("status", parsed.requested, miss ? `level=missing (${miss.reason}, ${miss.checked})` : "level=missing");
-      return json({ ...status, entry: paths.entry, level: "missing", ...(miss ? { error: missingNote(miss, settings().retry_after_days) } : {}) });
+      return unchecked({ ...status, entry: paths.entry, level: "missing", ...(miss ? { error: missingNote(miss, settings().retry_after_days) } : {}) });
     }
   );
 
@@ -456,10 +471,10 @@ export function registerTools(server: McpServer): void {
     "fh_library_read",
     [
       "One piece of a stored document's Markdown, never the whole. Three ways to ask:",
-      "- no section, no query: the outline, headings with word counts (full text, or abstract only).",
+      "- no section, no query: the outline, headings with word counts. Every answer's level says what was read: full_text or abstract.",
       "- section: that heading's own text, capped at max_chars, its subsections listed. The heading matches as a case-insensitive substring; a repeated heading as \"Participants [3/12]\". \"Abstract\" on a full text without one: the stored abstract; \"Declarations\": funding, conflicts of interest, acknowledgements, ethics.",
-      "- section \"Corrections\": the stored corrections of a corrected paper (the journal's notices, PubMed's corrected abstract sentences). Every answer for such a paper carries correction, one line saying so.",
-      "- query: the passages holding every term, best first, at most max_hits (more: how many further passages match), each a window of at most 1000 chars with its section. Case, accents, hyphens, plurals and -ed/-ing forms match; a matching table row comes with its header row. partial: true with missing_terms when no passage holds them all. With section: inside that section.",
+      "- section \"Corrections\": the stored corrections of a corrected paper (the journal's notices, PubMed's corrected abstract sentences). Every answer for such a paper carries correction, one line saying so; a retracted paper's, retraction; one under an expression of concern, concern; one with a newer version, newer_version.",
+      "- query: the passages holding every term, best first, at most max_hits (more: how many further passages match), each a window of at most 1000 chars with its section. Case, accents, hyphens, plurals and -ed/-ing forms match; a matching table row comes with its header row. partial: true with missing_terms when no passage holds them all; no passage holding any: no passages, every term in missing_terms, sections where it looked. Then try again in the paper's own words (\"end point\" for \"outcome\"). With section: inside that section.",
       "A document not yet in the library is downloaded into it first (added: true): the library is this server's cache of sources, the only thing a read writes. abstract_only: true reads only the abstract, at once: use it whenever the abstract is enough (screening, design, size, main finding). Without it, an article whose full text was never searched for gets that search first (seconds, up to a minute, once).",
       "A malformed ID, or an article that cannot be added, answers error.",
     ].join("\n"),
@@ -499,14 +514,24 @@ export function registerTools(server: McpServer): void {
       if (abstractOnly && !existsSync(paths.md)) { log("read", parsed.requested, "error abstract only: no abstract stored"); return out({ requested: parsed.requested, entry: paths.entry, error: `no abstract stored for ${parsed.requested}${stored ? "; a full text is: read again without abstract_only" : ""}` }); }
       const full = stored && !abstractOnly;
       const md = full ? splitLegacyBlock(readFileSync(paths.fulltextMd, "utf8")).text : readFileSync(paths.md, "utf8");
-      const text = full ? "full_text" : "abstract";
+      const level = full ? "full_text" : "abstract";
       // A corrected paper: every answer says so in one line; the corrections themselves are section "Corrections".
       const corrs = parsed.type === "pmid" || parsed.type === "doi" ? readCorrections(paths) : [];
-      const correction = parsed.type === "pmid" || parsed.type === "doi" ? correctionNote(readMeta(paths), corrs) : null;
-      // abstract_only: whether more can be had — a full text stored, or never searched for.
-      const more = abstractOnly ? (stored ? { fulltext: "stored" } : untried(paths) ? { fulltext: "not tried" } : {}) : {};
-      const base = { requested: parsed.requested, entry: paths.entry, text, ...(correction ? { correction } : {}), ...more, ...(added ? { added: true } : {}) };
-      const headings = () => outline(md, text).sections;
+      const article = parsed.type === "pmid" || parsed.type === "doi";
+      const meta = article ? readMeta(paths) : null;
+      const correction = meta ? correctionNote(meta, corrs) : null;
+      // A retracted paper: every answer says so, as for a correction — a read alone must not lead to citing it.
+      const retraction = meta?.retracted ? `${citability(meta).comment} — not evidence, do not cite it.` : null;
+      // What else the status's comment says of a citable paper, one line each: an expression of concern, a newer version.
+      const cite = (c: { source: string; pmid?: string | null }) => `${c.source}${c.pmid ? ` (pmid:${c.pmid})` : ""}`;
+      const notes = (t: string) => (meta && !meta.retracted ? meta.corrections.filter((c) => c.type === t).map(cite) : []);
+      const concerns = notes("expression_of_concern_in"), updates = notes("update_in");
+      const concern = concerns.length ? `expression of concern: ${concerns.join("; ")} — the journal doubts this paper; say so where you cite it.` : null;
+      const newer_version = updates.length ? `superseded by a newer version: ${updates.join("; ")} — cite that one.` : null;
+      // Whether more can be had: a full text stored (abstract_only did not use it), never searched for, or searched for and not found.
+      const more = abstractOnly ? (stored ? { fulltext: "stored" } : untried(paths) ? { fulltext: "not tried" } : {}) : article && !stored ? { fulltext: "not found" } : {};
+      const base = { requested: parsed.requested, entry: paths.entry, level, ...(retraction ? { retraction } : {}), ...(concern ? { concern } : {}), ...(newer_version ? { newer_version } : {}), ...(correction ? { correction } : {}), ...more, ...(added ? { added: true } : {}) };
+      const headings = () => outline(md, level).sections;
       const describe = (r: SearchResult) => `${r.passages.length} passages${r.partial ? " partial" : ""}${r.passages.filter((x) => x.clipped).length ? ` ${r.passages.filter((x) => x.clipped).length} clipped` : ""}${r.missing_terms.length ? ` (missing: ${r.missing_terms.join(", ")})` : ""}`;
       if (section && query) {
         const found = findSections(md, section);
@@ -523,6 +548,11 @@ export function registerTools(server: McpServer): void {
         const all = correctionsText(corrs), cap = max_chars ?? 6000, body = all.slice(0, cap), count = (t: string) => t.split(/\s+/).filter(Boolean).length;
         log("read", parsed.requested, `section "Corrections" → ${corrs.length} stored, ${count(all)} words${body.length < all.length ? ` truncated to ${count(body)}` : ""}`);
         return out({ ...base, heading: "Corrections", words: count(all), text: body, returned_words: count(body), truncated: body.length < all.length, files: corrs.map((c) => c.file) });
+      }
+      if (section && !query && /^corrections?$/i.test(section.trim()) && correction) {
+        const notices = (meta?.corrections ?? []).filter((c) => c.type === "erratum_in" && c.pmid).map((c) => `pmid:${c.pmid}`);
+        log("read", parsed.requested, `section "Corrections" → none stored`);
+        return out({ ...base, error: `the correction's text could not be obtained${notices.length ? `; the notice is a record of its own: fh_library_read ${notices.join(", ")}` : ""}` });
       }
       if (section) {
         const cap = max_chars ?? 6000;
@@ -551,7 +581,7 @@ export function registerTools(server: McpServer): void {
         if (!r.passages.length) return out({ ...base, query, ...r, sections: headings().map((s) => s.heading) });
         return out({ ...base, query, ...r });
       }
-      const o = outline(md, text);
+      const o = outline(md, level);
       log("read", parsed.requested, `outline ${o.sections.length} sections ${o.words} words`);
       return out({ ...base, ...o });
     }
@@ -580,6 +610,8 @@ export function registerTools(server: McpServer): void {
       }
       // The cache in front of the model (src/verify/cache.ts): the same claim on the same stored text answers from disk.
       const { cached, ...r } = await verifyCached(claim, id, cfg, cfg ? decider(cfg) : null, FH_EVIDENCE_DIR);
+      // The full text was searched for and not found: no "the full text may" (src/verify/verify.ts).
+      if (r.reason === ABSTRACT_STORED && !pid.error && !untried(entryPaths(FH_EVIDENCE_DIR, pid.type!, pid.id!))) r.reason = ABSTRACT_ONLY;
       if (!r.error && r.score !== null) bump("verify", cached);   // a judgement: from disk, or the model
       // Time first, padded so the columns line up ("  2.1s", " 13.1s"), then
       // the verdict, the basis, the score, "cached" when no model ran, and the whole claim (the provider is in fh_info and the TUI's decider line).
@@ -600,18 +632,18 @@ export function registerTools(server: McpServer): void {
       "Is this server set up and working, and what does the library hold: one JSON answer, no arguments. Use it to see which build is loaded, to find why a download, fh_verify_claim or a search fails (is the service configured, does it answer right now), and for the library's size. For the state of one entry use fh_library_status.",
       `Good to know: each service is asked when you call (seconds; up to a minute when one does not answer). The counts are as of counted, up to ${COUNTS_MAX_AGE_MS / 60_000} minutes old, counted again in the background. A configuration value is never shown, only where it came from.`,
       "Fields:",
-      "- package, version, log: the build and its log file; evidence_dir, host",
+      "- package, version, log: the build and its log file; evidence_dir",
       "- entries, size, by_type, by_level: the library's counts; types: per type (pmid, doi, dailymed, nct, url — pages stored by fh_fetch_url) its entries by level (full_text, abstract, title), retracted and fulltext_not_tried (articles stored from PubMed alone)",
       "- retracted, not_citable, errata, concerns, updates: entries with such a notice",
       "- tiers: the retrieval sources in run order, and which are off",
-      "- download: the Playwright servers with the version they must run, the Chrome stages, whether an unlocker is configured",
+      "- download: fetch proxy set, Playwright servers (count, version they must run), Chrome stages (count), unlocker set",
       "- config: each setting's source (environment, .env or default)",
       "- verify: the decision model behind fh_verify_claim, and whether it answers",
       ...(evidEnabled() ? ["- evid: how many EVIDs there are (entries) and how many hold an evidence map (evidence_maps)"] : []),
       ...(evidenceMapEnabled() ? ["- evidence_map: the discovery, screening and ranking models of fh_evmap_create_map, and where its prompts come from"] : []),
       ...(webSearchConfigured() ? ["- web_search: the providers behind fh_web_search"] : []),
       ...(dataciteInfo() ? ["- datacite: the fh_datacite tools' system (test or production), resolver, account, prefix, new_doi (a new DOI's form)"] : []),
-      "- unlockers: whether each answers (checked_secs_ago: a check reused, up to 15 min old); stages: our own hosts (fetch proxy, Playwright servers, Chrome), whether each is reachable",
+      "- unlockers: whether each answers (checked_secs_ago: a check reused, up to 15 min old); stages: fetch proxy, Playwright, Chrome, numbered, whether each is reachable",
       "- cache: hits and misses since this server started: verify (fh_verify_claim), fetch (fh_fetch_url), search (the search tools), pubmed (fh_pubmed_fetch_articles, per PMID)",
     ].join("\n"),
     {},
@@ -646,7 +678,7 @@ export function registerTools(server: McpServer): void {
       // This process's cache counters since it started (every server publishes them under <library>/.servers/ as well).
       const s = currentStats();
       const cache = s ? { since: s.started, verify: s.verify, fetch: s.fetch, search: s.search, pubmed: s.pubmed } : null;
-      return { content: [{ type: "text" as const, text: compact({ package: pkg.name, version: localBuild ?? pkg.version, log: LOG_FILE, ...info, ...(counts ?? { counted: null, counting: "the library is being counted for the first time — call again in a minute" }), cache }) }] };
+      return { content: [{ type: "text" as const, text: compact({ package: pkg.name, version: localBuild ?? pkg.version, log: LOG_FILE, ...withoutAddresses(info), ...(counts ?? { counted: null, counting: "the library is being counted for the first time — call again in a minute" }), cache }) }] };
     }
   );
 
@@ -655,7 +687,7 @@ export function registerTools(server: McpServer): void {
   // from disk when young enough, else through the multi-stage download (src/urlfetch.ts).
   server.tool(
     "fh_fetch_url",
-    `Fetch a web page as Markdown: the standard fetch tool, cached and hardened. Use it for any URL instead of a plain fetch or a browser. A page fetched in the last ${settings().refresh_after_days} days is answered from disk in milliseconds; a page a plain fetch cannot get (403, rate limit, bot wall, script-rendered) is fetched through the configured browsers and unlockers in this one call. PDFs come back as Markdown; XML, JSON and other text as is. To verify a link, title_only returns just its title line. A PubMed, ClinicalTrials.gov, DailyMed or doi.org URL is answered from the library's record of it. A failed fetch is remembered for ${settings().retry_after_days} d.`,
+    `Fetch a web page as Markdown: the standard fetch tool, cached and hardened. Use it for any URL instead of a plain fetch or a browser. A page fetched in the last ${settings().refresh_after_days} days is answered from disk in milliseconds; a page a plain fetch cannot get (403, rate limit, bot wall, script-rendered) is fetched through the configured browsers and unlockers in this one call. PDFs come back as Markdown; XML, JSON and other text as is. To verify a link, title_only returns just its title line. A PubMed, ClinicalTrials.gov, DailyMed or doi.org URL is answered from the library's record of it (to read it: fh_library_read with its ID). A failed fetch is remembered for ${settings().retry_after_days} d.`,
     {
       url: z.string().describe("URL to fetch"),
       // Optional, not .default(5000): the log tells a model that set none from one that asked for 5000.
@@ -724,7 +756,8 @@ export function registerTools(server: McpServer): void {
       `The key facts of up to ${MAX_PMIDS} PubMed articles in one call: title, first author, year, publication types, retracted and library level. Use it to look at a list of PMIDs (a search's hits, a reference list) without reading each; for an abstract or full text: fh_library_read.`,
       "Faster and far smaller than asking PubMed: articles the library knows come from disk, the rest in one request, and all are stored for every later call.",
       "Answer: columns, and rows as arrays in that order, about 120 characters an article.",
-      "- design, participants, population: what kind of study it is, read from the abstract by a model; filled where known.",
+      // Only where a model fills them: the evidence map's screening model (src/characteristics.ts); none, never named.
+      ...(characteristicsAsk() ? ["- design, participants, population: what kind of study it is, read from the abstract by a model; filled where known."] : []),
       '- level "not found": PubMed has no such record.',
     ].join("\n"),
     { pmids: z.array(z.string()).min(1).max(MAX_PMIDS).describe('PubMed IDs, "30955454" or "pmid:30955454", up to 200.') },
@@ -867,7 +900,7 @@ Citations from OpenAlex. Cached ${searchCacheDays()} days.`,
     );
   }
 
-  // fh_datacite_* — DOIs at DataCite; development only, offered with FH_DATACITE_ENABLED (#103); src/datacite.ts,
+  // fh_datacite_* — DOIs at DataCite, offered when the account is set (#103); src/datacite.ts,
   // stuff/datacite/CONCEPT.md. Only with the account's keys: without them no tool, reading included.
   const dc = dataciteConfig(), di = dataciteInfo();
   if (dc && di) {
@@ -1171,9 +1204,9 @@ PubMed articles only: what a drug label states (adverse reactions, interactions,
   // name: the set ID for dailymed:<set ID> in one call (src/dailymedsearch.ts).
   server.tool(
     "fh_dailymed_search_labels",
-    `Find FDA drug labels on DailyMed by drug name, generic or brand: the total and up to ${MAX_LABELS} rows as arrays in columns order — set ID, title (drug and form), labeler (the company), published date, version, and the library level when the label is already stored. Newest first. A generic name lists every maker's label; labeler narrows to one company ("Boehringer" for Micardis's maker), a brand name to its own labels. Pass the set ID as "dailymed:<set ID>" to fh_library_read or fh_library_add. Use this, not DailyMed's search page: fetched as Markdown the page shows no set IDs, raw it is some 150,000 characters. The same search is answered from disk for ${searchCacheDays()} days.`,
+    `Find FDA drug labels on DailyMed by drug name, generic or brand: the total and up to ${MAX_LABELS} rows as arrays in columns order — set ID, title (drug and form), labeler (the company), published date, version, and the library level when the label is already stored. Newest first. A generic name lists every maker's label; labeler narrows to one company ("Boehringer" for Jardiance's maker), a brand name to its own labels. The reference label: the brand name, narrowed with labeler to its maker; repackagers relabel the same text. No brand label left (brand withdrawn): any label of the same drug and form; generics carry the same text. Pass the set ID as "dailymed:<set ID>" to fh_library_read or fh_library_add. Use this, not DailyMed's search page: fetched as Markdown the page shows no set IDs, raw it is some 150,000 characters. The same search is answered from disk for ${searchCacheDays()} days.`,
     {
-      drug_name: z.string().describe('Generic or brand name: "telmisartan", "Micardis".'),
+      drug_name: z.string().describe('Generic or brand name: "empagliflozin", "Jardiance".'),
       labeler: z.string().optional().describe("Part of the company's name, to narrow to its labels: \"Boehringer\"."),
       max_results: z.number().int().min(1).max(MAX_LABELS).default(20).describe("Rows to return (1–100)."),
     },

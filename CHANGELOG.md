@@ -1,5 +1,14 @@
 # Forever Healthy Evidence MCP — Change Log
 
+### v1.3.0 — 2026-12-09
+
+* **DOIs for your own work**: register DOIs at DataCite for the reviews, reports and datasets you publish — create a draft, update, publish, hide, delete a draft, list and look up your DOIs. Set your DataCite repository account (`FH_DATACITE_REPOSITORY_ID`, `FH_DATACITE_PASSWORD`, `FH_DATACITE_PREFIX`, `FH_DATACITE_API_URL`) and the `fh_datacite` tools appear.
+* **Retractions on every read**: every `fh_library_read` answer for a retracted paper now says so in one line, not only `fh_library_status`.
+* **Concerns and newer versions on every read**: a paper under an expression of concern, or with a newer version, says so on every `fh_library_read`, as the status does.
+* **Clearer full-text state**: a read says `fulltext: "not found"` when the full text was searched for and no source had it, and `fh_verify_claim` then says only the abstract could be obtained, not that the full text may state the claim.
+* **`level` in read answers**: `fh_library_read` names what it read (`full_text` or `abstract`) as `level`, as the status does; `text` is now only ever the content.
+* **No addresses in `fh_info`**: its answer, which goes to the model's provider, no longer names your machines, hosts or ports; the browser and proxy stages are numbered, and the log keeps the addresses.
+
 ### v1.2.0 — 2026-11-30
 
 * **Corrections of a paper**: the text of a paper's correction notice (erratum) is now fetched and stored with the paper. Every `fh_library_read` answer for a corrected paper says so in one line, section `Corrections` returns the correction, and `fh_verify_claim` judges a claim against the paper as corrected: a figure the correction replaced no longer passes, the corrected one does. The `superseded` mark is gone; the answer names `corrections` instead.

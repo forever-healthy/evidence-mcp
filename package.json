@@ -1,6 +1,6 @@
 {
   "name": "evidence-mcp",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Power tools for AI agents to improve and speed up medical literature research",
   "type": "module",
   "bin": {
@@ -14,7 +14,7 @@
     "build": "node scripts/gen-prompts.mjs && tsup src/index.ts --format esm --target node18 --clean --no-splitting",
     "dev": "tsx src/index.ts",
     "prepublishOnly": "npm run build",
-    "test": "node scripts/gen-prompts.mjs && FH_EVIDENCE_DIR=$(mktemp -d) tsx --test test/*.test.ts",
+    "test": "node scripts/gen-prompts.mjs && FH_EVIDENCE_DIR=$(mktemp -d) tsx --test --test-force-exit test/*.test.ts",
     "tui": "bash tui/run.sh"
   },
   "engines": {

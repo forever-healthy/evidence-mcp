@@ -76,7 +76,7 @@ export type Status = {
   participants?: number | null;
   population?: string | null;
   characteristics_by?: string | null;
-  fulltext?: "not tried";        // a paper stored from PubMed alone (a batch, the evidence map): no full-text source tried yet
+  fulltext?: "not tried" | "not found";   // not tried: stored from PubMed alone (a batch, the evidence map), no full-text source tried yet; not found: tried, none had it
   version: string | null;
   retrieved_by: string | null;
   retrieved_date: string | null;
@@ -377,7 +377,7 @@ export function statusFromMeta(p: EntryPaths, m: Meta, base: Status): Status {
     has_abstract: m.has_abstract, level: m.level === "abstract" && !m.has_abstract ? "title" : m.level, version: m.version,
     retrieved_by: m.retrieved_by || null, retrieved_date: m.retrieved_date || null, pubmed_checked: m.pubmed_checked || null,
     attempts: m.attempts, files: m.files,
-    ...(fulltextNeverTried(m) ? { fulltext: "not tried" as const } : {}),
+    ...(fulltextNeverTried(m) ? { fulltext: "not tried" as const } : m.level === "abstract" && (m.pmid || m.doi) ? { fulltext: "not found" as const } : {}),
     ...(m.design ? { design: m.design, participants: m.participants ?? null, population: m.population ?? null, characteristics_by: m.characteristics_by ?? null } : {}),
     glyphs_unresolved: full === null ? null : countUnresolved(full),
   };

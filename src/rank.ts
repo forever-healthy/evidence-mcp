@@ -74,9 +74,12 @@ export function evmapModels(env: NodeJS.ProcessEnv = process.env): { models: Evm
   const s = screenConfig(env);
   if (!s.ok) problems.push(`evidence map screening: ${s.reason} — fh_evmap_create_map will refuse to run`);
   if (s.ok) {
-    const k = s.key;
-    const looks = k.startsWith("sk-ant-") ? "anthropic" : k.startsWith("sk-or-") ? "openrouter" : k.startsWith("xai-") ? "xai" : k.startsWith("AIza") || k.startsWith("AQ.") ? "google" : k.startsWith("sk-") ? "openai" : null;
-    if (looks && looks !== s.provider) problems.push(`evidence map screening: the key for ${s.provider} looks like a ${looks} key (FH_EVMAP_${s.provider.toUpperCase()}_API_KEY or FH_EVMAP_SCREENING_API_KEY)`);
+    // the pool keys go to the screening's provider too: each checked like its own key
+    const looks = (k: string) => k.startsWith("sk-ant-") ? "anthropic" : k.startsWith("sk-or-") ? "openrouter" : k.startsWith("xai-") ? "xai" : k.startsWith("LLM_") ? "meta" : k.startsWith("AIza") || k.startsWith("AQ.") ? "google" : k.startsWith("sk-") ? "openai" : null;
+    const own = looks(s.key);
+    if (own && own !== s.provider) problems.push(`evidence map screening: the key for ${s.provider} looks like a ${own} key (FH_EVMAP_${s.provider.toUpperCase()}_API_KEY or FH_EVMAP_SCREENING_API_KEY)`);
+    const wrong = poolKeys(env).filter((p) => { const l = looks(p.key); return l && l !== s.provider; });
+    if (wrong.length) problems.push(`evidence map screening: pool key ${wrong.map((p) => `${p.n} (${looks(p.key)})`).join(", ")} not for ${s.provider} — the pool uses the screening's provider (FH_EVMAP_SCREENING_POOL_KEY_<n>)`);
   }
   const part = (name: "DISCOVERY" | "RANKING"): PartModel => {
     const r = rankConfig(env, name);

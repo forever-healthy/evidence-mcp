@@ -14,7 +14,7 @@ import { searchCacheDays, searchFile } from "./trials.js";
 //   GET https://dailymed.nlm.nih.gov/dailymed/services/v2/spls.json?drug_name=…[&labeler=…]&pagesize=…
 // newest first. A generic name returns every maker's label (telmisartan: 69,
 // most of them generics and repackagers): `labeler` narrows to one company
-// ("Boehringer" for the originator), a brand name ("Micardis") to its labels.
+// ("Boehringer" for the originator), a brand name ("Jardiance") to its labels.
 // The title carries the form and the labeler in brackets
 // ("TELMISARTAN TABLET [PD-RX PHARMACEUTICALS, INC.]"): split into the two.
 // Cached under search/ for FH_SEARCH_CACHE_DAYS, as the other searches; the

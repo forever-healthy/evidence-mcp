@@ -15,7 +15,7 @@ export type Section = {
 };
 
 export type Outline = {
-  text: "full_text" | "abstract";
+  level: "full_text" | "abstract";   // what was read; named as in the status, so text is only ever content
   words: number;
   sections: { level: number; heading: string; words: number }[];
 };
@@ -46,8 +46,8 @@ const countWords = (s: string) => (s.replace(/^#{1,6}\s+/gm, "").match(/\S+/g) ?
 
 // The level-1 heading is the paper's title, not a section: left out of the
 // outline and of section matching.
-export function outline(md: string, text: Outline["text"]): Outline {
-  return { text, words: countWords(md), sections: sections(md).filter((s) => s.level > 1).map(({ level, label, words }) => ({ level, heading: label, words })) };
+export function outline(md: string, level: Outline["level"]): Outline {
+  return { level, words: countWords(md), sections: sections(md).filter((s) => s.level > 1).map(({ level, label, words }) => ({ level, heading: label, words })) };
 }
 
 // The sections whose heading contains `name` (case-insensitive); among several

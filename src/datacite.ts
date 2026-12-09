@@ -3,11 +3,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { str } from "./env.js";
 
-// DataCite: DOIs for published work (#103, stuff/datacite/CONCEPT.md). Development only, offered with
-// FH_DATACITE_ENABLED. Generic: the functions pass JSON metadata to DataCite's REST API (/dois) and return its
+// DataCite: DOIs for published work (#103, stuff/datacite/CONCEPT.md). Offered when the account is set
+// (public since 1.3.0; FH_DATACITE_ENABLED, the former development switch, is no longer read). Generic: the
+// functions pass JSON metadata to DataCite's REST API (/dois) and return its
 // answer; they know nothing about a particular publisher.
 //
-//   FH_DATACITE_ENABLED         the switch; off, nothing here is offered or named
 //   FH_DATACITE_REPOSITORY_ID   the repository account (not the member login), e.g. ABCD.EFGHIJ
 //   FH_DATACITE_PASSWORD        its password
 //   FH_DATACITE_PREFIX          its prefix, 10.xxxxx
@@ -24,7 +24,9 @@ import { str } from "./env.js";
 // deleted, only hidden from DataCite's search again), the server draws the suffix, a URL that already has a DOI in
 // the account is refused, only a draft can be deleted, and nothing is written outside the account's prefix.
 
-export const dataciteEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => /^(true|1|yes|on)$/i.test(env.FH_DATACITE_ENABLED?.trim() ?? "");
+// The account's four keys; any of them set means DataCite is wanted, and the rest must follow.
+const ACCOUNT = ["FH_DATACITE_REPOSITORY_ID", "FH_DATACITE_PASSWORD", "FH_DATACITE_PREFIX", "FH_DATACITE_API_URL"] as const;
+export const dataciteEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => ACCOUNT.some((n) => str(n, env));
 
 const TEST = "https://api.test.datacite.org", PRODUCTION = "https://api.datacite.org";
 const DEFAULT_FORMAT = "####-####";
@@ -52,10 +54,10 @@ export function dataciteConfig(env: NodeJS.ProcessEnv = process.env): DataciteCo
   return repository && password && prefix && api ? { api, repository, password, prefix, system: systemOf(api) } : null;
 }
 
-// The switch on with keys missing, or in a form DataCite does not have: said at startup and in fh_info, and no tool is offered.
+// Some of the account's keys set and others missing, or in a form DataCite does not have: said at startup and in fh_info, and no tool is offered.
 export function dataciteProblems(env: NodeJS.ProcessEnv = process.env): string[] {
   if (!dataciteEnabled(env)) return [];
-  const names = ["FH_DATACITE_REPOSITORY_ID", "FH_DATACITE_PASSWORD", "FH_DATACITE_PREFIX", "FH_DATACITE_API_URL"];
+  const names: readonly string[] = ACCOUNT;
   const out: string[] = [];
   const set = names.filter((n) => str(n, env));
   if (set.length < names.length) out.push(`DataCite: ${names.filter((n) => !set.includes(n)).join(", ")} unset — the fh_datacite tools are not offered${set.includes("FH_DATACITE_API_URL") ? "" : ` (FH_DATACITE_API_URL: ${TEST} or ${PRODUCTION})`}`);
@@ -344,7 +346,7 @@ export async function deleteDoi(raw: string, d: Deps): Promise<Outcome<{ doi: st
   const now = await fetchDoi(doi, d);
   if ("error" in now) return { ok: false, error: now.error };
   if ("missing" in now) return { ok: false, input: true, error: `no DOI ${doi} in this account` };
-  if (now.attrs.state !== "draft") return { ok: false, input: true, error: `${doi} is ${now.attrs.state}: only a draft can be deleted. A DOI that was public stays for good; its metadata and URL can be changed (fh_datacite_update_doi)${now.attrs.state === "findable" ? ", and it can be hidden from DataCite's search (fh_datacite_hide_doi)" : ""}.` };
+  if (now.attrs.state !== "draft") return { ok: false, input: true, error: `${doi} is ${now.attrs.state}: only a draft can be deleted. A DOI that was public stays for good; its metadata and URL can be changed (fh_datacite_update_doi)${now.attrs.state === "findable" ? ", and it can be hidden from DataCite's search (fh_datacite_hide_doi)" : ""} — ask the user which they want.` };
   const a = await d.call("DELETE", d.api + path(doi), undefined, auth(d.cfg));
   if (a.status !== 204 && a.status !== 200) return failed(a, "delete");
   remember(d, doi, null);

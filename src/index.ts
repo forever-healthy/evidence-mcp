@@ -10,7 +10,7 @@ import { verifyProblems } from "./verify/config.js";
 import { evidenceMapEnabled } from "./evidencemap.js";
 import { evmapModels } from "./rank.js";
 import { abandonAll } from "./race.js";
-import { log, migrateLogName } from "./log.js";
+import { connected, log, migrateLogName } from "./log.js";
 import { migrateWalls } from "./walls.js";
 import { startStats } from "./stats.js";
 import { BROKEN_INSTRUCTIONS, buildLabel, INSTRUCTIONS, localBuild, pkg, registerTools } from "./tools.js";
@@ -38,5 +38,7 @@ process.on("exit", abandonAll);
 for (const problem of [...resolveTiers().problems, ...verifyProblems(), ...(evidenceMapEnabled() ? evmapModels().problems : []), ...dataciteProblems()]) log("startup", null, `!! ${problem}`);   // a misconfigured source list or decision model, said once, where the TUI shows it
 
 const transport = new StdioServerTransport();
+// A turn later: a client that sends "initialized" without waiting for the answer to "initialize" is read first.
+server.server.oninitialized = () => { setImmediate(() => { const c = server.server.getClientVersion(); connected(c?.name, c?.version); }); };
 await server.connect(transport);
 }

@@ -161,6 +161,15 @@ const bare = (reason: string) => reason.replace(UNLOCKER_PREFIX, "").replace(STA
 // and the PDF link a landing page names (pdfUrl).
 type Attempt = TierHit | { ok: false; reason: string; url?: string; pdfUrl?: string };
 const reasonOf = (x: Attempt) => x.ok ? "" : x.reason;
+
+// The log line for a copy refused as another document. Loud ("!!"), except from a supplement store: publishers
+// deposit an article's supplementary files on Figshare under the article's title and abstract, so indexes list
+// them as a free copy of the paper. Refusing those is the check at work, not a problem to look at
+// (2026-12-01: a Taylor & Francis supplement, alerted from figshare.com and tandf.figshare.com).
+export const supplementStore = (url: string): boolean => { try { return /(^|\.)figshare\.com$/i.test(new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname); } catch { return false; } };
+export const refusalLine = (reason: string, url: string): string => supplementStore(url)
+  ? `full text refused as ${reason} — ${url} | a supplement store: the paper's supplementary file, not the paper`
+  : `!! full text refused as ${reason} — ${url} | it names the paper but holds no sentence of its abstract; if this line is frequent, the check is wrong`;
 async function tryOne(p: Paper, c: Candidate, tier: string, via: Via = "plain", signal?: AbortSignal): Promise<Attempt> {
   let got: { bytes: Buffer; contentType: string; url?: string };
   try {
@@ -184,7 +193,7 @@ async function tryOne(p: Paper, c: Candidate, tier: string, via: Via = "plain", 
   // A copy thrown out as another document is said loudly: the check must stay rare (8 of 5,164 on live when it was
   // built, 2026-11-26) — a log with many of these lines means it throws out real full texts.
   if (!r.ok && r.refused) {
-    log("add", p.pmid ? `pmid:${p.pmid}` : p.doi ? `doi:${p.doi}` : null, `!! full text refused as ${r.reason} — ${got.url ?? c.url} | it names the paper but holds no sentence of its abstract; if this line is frequent, the check is wrong (#7)`);
+    log("add", p.pmid ? `pmid:${p.pmid}` : p.doi ? `doi:${p.doi}` : null, refusalLine(r.reason, got.url ?? c.url));
     return { ok: false, reason: r.reason, url: got.url };
   }
   if (!r.ok) return { ok: false, reason: c.pdf && r.format !== "pdf" ? `not a pdf (${r.reason})` : r.reason, url: got.url, pdfUrl: r.format === "html" ? pdfLink(bytes.toString("utf8"), got.url ?? c.url) : undefined };

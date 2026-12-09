@@ -1,4 +1,4 @@
-![Version](https://img.shields.io/badge/Version-1.2.0-green.svg)
+![Version](https://img.shields.io/badge/Version-1.3.0-green.svg)
 ![License MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 [![Forever Healthy](https://img.shields.io/badge/(c)_2026-Forever_Healthy-573D7D.svg)](https://forever-healthy.org)
 [![npm](https://img.shields.io/badge/npm-evidence--mcp-cb3837.svg)](https://www.npmjs.com/package/evidence-mcp)
@@ -16,6 +16,7 @@ Toolset:
 - A self-building local library of sources: PMID, DOI, DailyMed, NCT
 - Decider-based claim verification against those sources
 - Complete cited-by lists for any article
+- DOIs for your own published work
 - Optimized access to PubMed, ClinicalTrials.gov & DailyMed
 - Optimized web fetch and web search
 
@@ -53,6 +54,14 @@ This project is part of the Forever Healthy [Longevity AI Stack](https://forever
 - From OpenAlex; PubMed's own "cited by" covers only citations from PubMed Central
 - Filtered by publication type and year, sorted by newest or most cited
 - Local caching
+
+### DataCite DOIs for Published Work
+
+- Register DOIs for the work you publish (reviews, reports, datasets) with DataCite
+- Full lifecycle: draft, update, publish, hide, delete draft
+- List and look up the DOIs of your account
+- Safe by design: every new DOI starts as a draft, publishing is a step of its own, the DOI's number is drawn for you, and a page that already has a DOI is not registered twice
+- Works with DataCite's test system and production
 
 ### Optimized PubMed Access
 
@@ -119,6 +128,13 @@ This project is part of the Forever Healthy [Longevity AI Stack](https://forever
 | `fh_pubmed_search_articles(query, max_results?, sort?, years?)` | search PubMed in its own syntax: PMID, title, first author, year, journal, publication types, PMCID, library level |
 | `fh_pubmed_fetch_articles(pmids)` | title, first author, year, publication types, retracted and level for up to 200 PMIDs at once |
 | `fh_citing_articles(id, types?, years?, sort?, max_results?)` | the articles that cite an article, in the columns of the PubMed search; filter by publication type and year, sort by newest or most cited |
+| `fh_datacite_create_doi(url, metadata?, namespace?)` | a new DOI for a work's landing page, as a draft; the suffix is drawn by the server |
+| `fh_datacite_update_doi(doi, metadata?, url?)` | change a DOI's metadata or landing page |
+| `fh_datacite_publish_doi(doi)` | make a DOI public; a public DOI can never be deleted |
+| `fh_datacite_hide_doi(doi)` | take a public DOI out of DataCite's search; it keeps resolving |
+| `fh_datacite_delete_doi(doi)` | delete a draft |
+| `fh_datacite_list_dois(state?, url?, query?, max_results?, page?)` | the account's DOIs: DOI, link, state, landing page, title, year, dates |
+| `fh_datacite_get_doi(doi, fields?)` | one DOI's record, all of it or the fields named |
 | `fh_clinicaltrials_search_studies(query \| intervention \| condition, status?, sort?, max_results?)` | search ClinicalTrials.gov: NCT ID, title, status, phase, enrollment, dates, primary outcome, conditions, interventions |
 | `fh_clinicaltrials_get_study_record(nct)` | one trial as a review needs it: status, design, enrollment, dates, outcomes, eligibility, result publications |
 | `fh_clinicaltrials_get_study_results(nct, max_chars?)` | a trial's posted results as Markdown, capped |
@@ -158,6 +174,11 @@ Works out of the box with the keyless sources (PubMed, PMC, Europe PMC, Unpaywal
 - Google: set your [Google AI Studio API key](https://aistudio.google.com/apikey); the free tier allows 50,000 input tokens per minute (one or two full-text papers), and on it Google may use what is sent to improve its products (the paid tier does not)
 - OpenAI: set your [OpenAI API key](https://platform.openai.com/api-keys)
 - Liquid AI: set your [Liquid API key](https://console.liquid.ai); the default model is `d1-ultra`
+
+**DOIs** (optional, for registering DOIs at DataCite)
+
+- Needs a DataCite repository account (ID, password, prefix), created under a DataCite member in [Fabrica](https://doi.datacite.org)
+- Set `FH_DATACITE_REPOSITORY_ID`, `FH_DATACITE_PASSWORD`, `FH_DATACITE_PREFIX` and `FH_DATACITE_API_URL` (`https://api.test.datacite.org` to try it out, `https://api.datacite.org` for production); the `fh_datacite` tools appear when all four are set
 
 **Download Cascade** (optional)
 

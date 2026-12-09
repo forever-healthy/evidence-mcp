@@ -39,7 +39,7 @@ export type Info = {
   verify: { provider: string; model: string; base_url: string; local: boolean; ok?: boolean; ms?: number; error?: string | null; checked_secs_ago?: number } | null;
   evid?: { entries: number; evidence_maps: number };   // only when FH_EVID_ENABLED: the EVIDs, and how many hold an evidence map
   evidence_map?: EvmapModels;   // only when FH_EVMAP_ENABLED: the screening and ranking models
-  datacite?: NonNullable<ReturnType<typeof dataciteInfo>>;   // only when FH_DATACITE_ENABLED and its account is set: the system (test or production) and the account the fh_datacite tools use
+  datacite?: NonNullable<ReturnType<typeof dataciteInfo>>;   // only when the DataCite account is set: the system (test or production) and the account the fh_datacite tools use
   web_search?: string[];   // the providers behind fh_web_search (every one with a key); absent: no provider key, the tool is not offered
   unlockers: { provider: string; ok?: boolean; ms?: number; error?: string | null; checked_secs_ago?: number }[];
   stages: { name: string; host: string; port: number; up?: boolean; ms?: number; error?: string | null }[];   // our own stage hosts (fetch proxy, Playwright, Chrome) and whether each answers (filled by fh_info)   // the last download stages in the order tried, and whether each answers (filled by fh_info)

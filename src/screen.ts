@@ -31,6 +31,9 @@ export const SCREEN_PROVIDERS = {
   openrouter: { api: "openai", url: "https://openrouter.ai/api/v1", keyPrefix: "sk-or-", body: { reasoning: { enabled: false } } },
   // xAI (Grok), OpenAI-compatible (2026-11-22; models from its /v1/models list)
   xai: { api: "openai", url: "https://api.x.ai/v1", keyPrefix: "xai-" },
+  // Meta Model API (Muse), OpenAI-compatible (2026-12-09). Its models always reason, by default at
+  // effort max ("none" is refused): minimal is enough for a screening answer.
+  meta: { api: "openai", url: "https://api.meta.ai/v1", keyPrefix: "LLM_", body: { reasoning_effort: "minimal" } },
 } as const;
 export type ScreenProvider = keyof typeof SCREEN_PROVIDERS;
 export type ScreenConfig = { ok: true; provider: ScreenProvider; api: "anthropic" | "openai"; url: string; model: string; key: string; vars?: Vars } | { ok: false; reason: string };

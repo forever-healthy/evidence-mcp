@@ -292,8 +292,12 @@ export async function verifyClaim(claim: string, id: string, cfg: VerifyConfig |
       return { ...out, error: e instanceof Error ? e.message : String(e) };
     }
   }
-  return paper.basis === "full_text" ? { ...out, verdict: "not_supported" } : { ...out, verdict: "unverifiable", reason: "only the abstract is stored and it does not state the claim; the full text may" };
+  return paper.basis === "full_text" ? { ...out, verdict: "not_supported" } : { ...out, verdict: "unverifiable", reason: ABSTRACT_STORED };
 }
+// unverifiable on an abstract: the full text not searched for yet (it may state the claim), or searched for and
+// not found. fh_verify_claim picks the second when the record says the search ran — on a cached verdict too.
+export const ABSTRACT_STORED = "only the abstract is stored and it does not state the claim; the full text may";
+export const ABSTRACT_ONLY = "only the abstract could be obtained and it does not state the claim";
 
 // ---- Design notes: Claim verification — decisions, measurements, history ----
 //
@@ -385,7 +389,7 @@ export async function verifyClaim(claim: string, id: string, cfg: VerifyConfig |
 //
 // ### Log line
 //
-// Verdict words: `pass` / `fail` / `unverifiable` / `error` (2026-11-05 to 2026-11-07 the third was `na`; before, backed / not_backed / unverifiable; the TUI still colours the old words). `reason` is one of two fixed sentences: on `fail` with basis title, "no abstract and no full text: nothing to verify" (no model call, score null; the record is not citable either); on `unverifiable`, "only the abstract is stored and it does not state the claim; the full text may".
+// Verdict words: `pass` / `fail` / `unverifiable` / `error` (2026-11-05 to 2026-11-07 the third was `na`; before, backed / not_backed / unverifiable; the TUI still colours the old words). `reason` is one of two fixed sentences: on `fail` with basis title, "no abstract and no full text: nothing to verify" (no model call, score null; the record is not citable either); on `unverifiable`, "only the abstract is stored and it does not state the claim; the full text may", or, once the full text was searched for and not found, "only the abstract could be obtained and it does not state the claim" (fh_verify_claim picks it, 2026-12-09).
 //
 // One line per call: the time first (zero-padded, `00.7s`), then verdict,
 // basis, score, windows when more than one, and the whole claim after the bar.
